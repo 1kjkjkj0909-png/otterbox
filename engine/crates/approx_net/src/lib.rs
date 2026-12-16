@@ -11,8 +11,8 @@ pub mod session;
 pub mod transport;
 
 pub use interp::{
-    ErrorSmoother, LocalPredictor, NetClock, PredictedFrame, ReconcileResult, SampledEntityState,
-    SnapshotInterpolator,
+    ErrorSmoother, LocalPredictor, NetClock, PredictedFrame, PropCorrection, PropPredictor,
+    ReconcileResult, SampledEntityState, SnapshotInterpolator,
 };
 pub use protocol::{
     Channel, NetEntityState, NetId, NetMessage, NetSpawnDesc, PeerId, QuantizedQuat,
@@ -409,5 +409,155 @@ mod tests {
         server.poll_incoming(&mut srv_w, 700);
         assert!(server.client_peers().is_empty());
         assert_eq!(server.take_disconnected_peers(), vec![PeerId(1)]);
+    }
+
+    #[test]
+    fn same_peer_crash_reconnect_resets_reliable_and_succeeds() {
+        let net = InMemoryNetwork::new(LinkConditioner::default(), 42);
+        let mut server = NetServer::new(net.add_peer(PeerId::SERVER), ServerConfig::default());
+        let mut srv_w = ApproxWorld::new(WorldId(0));
+
+        // Client 1 connects cleanly, then disappears WITHOUT sending Disconnect
+        let mut c1 = NetClient::new(net.add_peer(PeerId(1)));
+        let mut c1_w = ApproxWorld::new(WorldId(1));
+        c1.send_hello("OldClient");
+        server.poll_incoming(&mut srv_w, 10);
+        c1.poll(&mut c1_w, 10);
+        assert!(c1.stats.connected);
+        let _ = server.take_joined_peers();
+
+        // Simulate client crashing and restarting on the same peer/address before timeout
+        drop(c1);
+        let mut c1_restarted = NetClient::new(net.add_peer(PeerId(1)));
+        let mut c1_w2 = ApproxWorld::new(WorldId(2));
+        c1_restarted.send_hello("RestartedClient");
+        server.poll_incoming(&mut srv_w, 20);
+        c1_restarted.poll(&mut c1_w2, 20);
+
+        assert!(
+            c1_restarted.stats.connected,
+            "Restarted client on same peer must receive Welcome immediately"
+        );
+        assert_eq!(server.take_joined_peers(), vec![PeerId(1)]);
+    }
+
+    #[test]
+    fn client_target_lead_covers_full_rtt_and_recovers_from_stall() {
+        // 200ms RTT (100ms one-way)
+        let net = InMemoryNetwork::new(
+            LinkConditioner {
+                latency_ms: 100,
+                jitter_ms: 0,
+                loss_rate: 0.0,
+            },
+            77,
+        );
+        let mut server = NetServer::new(
+            net.add_peer(PeerId::SERVER),
+            ServerConfig {
+                snapshot_every_n_ticks: 1,
+                ..Default::default()
+            },
+        );
+        let mut client = NetClient::new(net.add_peer(PeerId(1)));
+        let mut srv_w = ApproxWorld::new(WorldId(0)).with_hz(60.0);
+        let mut cli_w = ApproxWorld::new(WorldId(1)).with_hz(60.0);
+
+        client.send_hello("HighPing");
+        for step in 0..80u64 {
+            let now_ms = step * 16;
+            server.poll_incoming(&mut srv_w, now_ms);
+            client.poll(&mut cli_w, now_ms);
+            srv_w.tick = srv_w.tick.next();
+            cli_w.tick = cli_w.tick.next();
+            // Also verify empty states heartbeat keeps client clock alive
+            server.broadcast_state_update(srv_w.tick, &[]);
+        }
+
+        assert!(client.stats.connected);
+        assert!(
+            client.target_lead_ticks >= 14,
+            "At 200ms RTT (12 ticks), target_lead_ticks must cover full RTT + margin, got {}",
+            client.target_lead_ticks
+        );
+
+        // Simulate client freeze/stall of 50 ticks: client must snap instead of drifting for seconds
+        cli_w.tick = approx_core::TickId(cli_w.tick.0.saturating_sub(50));
+        for step in 80..95u64 {
+            let now_ms = step * 16;
+            server.poll_incoming(&mut srv_w, now_ms);
+            client.poll(&mut cli_w, now_ms);
+            srv_w.tick = srv_w.tick.next();
+            cli_w.tick = cli_w.tick.next();
+            server.broadcast_state_update(srv_w.tick, &[]);
+        }
+        let lead_after = cli_w.tick.0 as i64 - client.stats.last_server_tick.0 as i64;
+        assert!(
+            (lead_after - client.target_lead_ticks).abs() <= 2,
+            "Client tick should snap back after >24 tick stall: lead={lead_after}, target={}",
+            client.target_lead_ticks
+        );
+    }
+
+    #[test]
+    fn prop_predictor_does_not_pull_locally_pushed_box_backward_by_rtt() {
+        let mut pred = PropPredictor::default();
+        let box_id = NetId(101);
+        let dt = 1.0 / 60.0;
+
+        // Client simulates ticks 10..=16 pushing box forward from x=0 to x=1.2
+        for t in 10..=16u64 {
+            let x = (t - 10) as f32 * 0.2;
+            pred.record(
+                approx_core::TickId(t),
+                box_id,
+                Vec3::new(x, 0.5, 0.0),
+                Quat::IDENTITY,
+                Vec3::new(12.0, 0.0, 0.0),
+            );
+        }
+
+        // Delayed StateUpdate arrives for server_tick=10 (where box was at x=0.0)
+        // while client is already at tick=16 (x=1.2). Must be InSync (None) -> 0 pullback!
+        let auth_t10 = NetEntityState {
+            net_id: box_id,
+            pos: [0.0, 0.5, 0.0],
+            rot: QuantizedQuat::from_quat(Quat::IDENTITY),
+            linvel: [12.0, 0.0, 0.0],
+            angvel: [0.0; 3],
+        };
+        let corr = pred.evaluate(
+            approx_core::TickId(10),
+            auth_t10,
+            6.0,
+            dt,
+            Vec3::new(1.2, 0.5, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(12.0, 0.0, 0.0),
+        );
+        assert!(
+            corr.is_none(),
+            "Locally pushed box must NOT be pulled backward by RTT when tick 10 matches history!"
+        );
+    }
+
+    #[test]
+    fn net_clock_advances_monotonically_between_30hz_snapshots() {
+        let mut clock = NetClock::new(1.0 / 60.0);
+        clock.observe_server_tick(approx_core::TickId(100));
+        let mut prev = clock.render_tick;
+
+        for step in 1..=20u64 {
+            if step % 2 == 0 {
+                clock.observe_server_tick(approx_core::TickId(100 + step));
+            }
+            clock.advance(1.0 / 60.0);
+            let delta = clock.render_tick - prev;
+            assert!(
+                delta > 0.94 && delta < 1.06,
+                "NetClock render_tick step should be smooth without sawtooth jumps: delta={delta}"
+            );
+            prev = clock.render_tick;
+        }
     }
 }

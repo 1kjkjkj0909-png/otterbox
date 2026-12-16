@@ -122,9 +122,10 @@ fn run_headless_server(bind_addr: String) {
 
         let steps = world.timestep.accumulate(dt);
         for _ in 0..steps {
+            let simulated_tick = world.tick;
             schedule.run_tick(&mut world, false);
             let states = collect_states(&world);
-            server.broadcast_state_update(world.tick, &states);
+            server.broadcast_state_update(simulated_tick, &states);
         }
         std::thread::sleep(Duration::from_millis(2));
     }
