@@ -1,11 +1,23 @@
 use crate::interp::{
-    ErrorSmoother, LocalPredictor, NetClock, ReconcileResult, SampledEntityState,
+    ErrorSmoother, LocalPredictor, NetClock, PropPredictor, ReconcileResult, SampledEntityState,
     SnapshotInterpolator,
 };
 use crate::protocol::{Channel, NetEntityState, NetId, NetMessage, NetSpawnDesc, PeerId};
 use crate::transport::NetTransport;
 use approx_core::{ApproxWorld, PlayerId, PlayerInput, TickId, TYPE_NET_ID};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_SESSION_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_session_nonce() -> u64 {
+    let seq = NEXT_SESSION_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    (nanos ^ (seq.wrapping_mul(0x9E37_79B9_7F4A_7C15))).max(1)
+}
 
 /// Server replication configuration.
 #[derive(Debug, Clone, Copy)]
@@ -33,6 +45,7 @@ impl Default for ServerConfig {
 
 struct ClientRecord {
     peer_id: PeerId,
+    session_nonce: u64,
     last_received_input_tick: TickId,
     last_heard_ms: u64,
 }
@@ -87,22 +100,33 @@ impl<T: NetTransport> NetServer<T> {
                 rec.last_heard_ms = now_ms;
             }
             match msg {
-                NetMessage::Hello { .. } => {
-                    let is_new = !self.clients.contains_key(&from);
+                NetMessage::Hello { session_nonce, .. } => {
+                    let existing_nonce = self.clients.get(&from).map(|r| r.session_nonce);
+                    let is_fresh_session = match existing_nonce {
+                        None => true,
+                        Some(prev_nonce) => prev_nonce != session_nonce,
+                    };
                     if let Some(rec) = self.clients.get_mut(&from) {
-                        // Duplicate Hello: refresh liveness without resetting last_received_input_tick
                         rec.last_heard_ms = now_ms;
+                        if is_fresh_session {
+                            // Client restarted from the same address before timeout eviction:
+                            // reset reliable sequence counters so Welcome & MapSnapshot aren't dropped.
+                            self.transport.reset_peer_reliable(from);
+                            rec.session_nonce = session_nonce;
+                            rec.last_received_input_tick = TickId(0);
+                        }
                     } else {
                         self.clients.insert(
                             from,
                             ClientRecord {
                                 peer_id: from,
+                                session_nonce,
                                 last_received_input_tick: TickId(0),
                                 last_heard_ms: now_ms,
                             },
                         );
                     }
-                    if is_new {
+                    if is_fresh_session {
                         self.newly_joined.push(from);
                     }
                     let welcome = NetMessage::Welcome {
@@ -117,11 +141,9 @@ impl<T: NetTransport> NetServer<T> {
                     }
                 }
                 NetMessage::ClientInputs { inputs, .. } => {
-                    let rec = self.clients.entry(from).or_insert(ClientRecord {
-                        peer_id: from,
-                        last_received_input_tick: TickId(0),
-                        last_heard_ms: now_ms,
-                    });
+                    let Some(rec) = self.clients.get_mut(&from) else {
+                        continue;
+                    };
                     let player = PlayerId(from.0);
                     let max_allowed_tick = world.tick.0.saturating_add(60);
                     for (tick, input) in inputs {
@@ -229,11 +251,26 @@ impl<T: NetTransport> NetServer<T> {
 
     /// Broadcasts compact authoritative entity states in MTU-safe chunks at `snapshot_every_n_ticks`.
     pub fn broadcast_state_update(&mut self, server_tick: TickId, states: &[NetEntityState]) {
-        if self.clients.is_empty() || states.is_empty() {
+        if self.clients.is_empty() {
             return;
         }
         let step = self.config.snapshot_every_n_ticks.max(1);
         if !server_tick.0.is_multiple_of(step) {
+            return;
+        }
+
+        if states.is_empty() {
+            for rec in self.clients.values() {
+                let msg = NetMessage::StateUpdate {
+                    server_tick,
+                    last_input_tick: rec.last_received_input_tick,
+                    states: Vec::new(),
+                };
+                if let Ok(encoded) = msg.encode() {
+                    self.transport
+                        .send(rec.peer_id, Channel::UnreliableSnapshot, encoded);
+                }
+            }
             return;
         }
 
@@ -265,7 +302,7 @@ impl<T: NetTransport> NetServer<T> {
             self.broadcast_state_update(server_tick, states);
             return;
         };
-        if self.clients.is_empty() || states.is_empty() {
+        if self.clients.is_empty() {
             return;
         }
         let step = self.config.snapshot_every_n_ticks.max(1);
@@ -287,6 +324,18 @@ impl<T: NetTransport> NetServer<T> {
                 if is_self || in_range {
                     filtered.push(st);
                 }
+            }
+            if filtered.is_empty() {
+                let msg = NetMessage::StateUpdate {
+                    server_tick,
+                    last_input_tick: rec.last_received_input_tick,
+                    states: Vec::new(),
+                };
+                if let Ok(encoded) = msg.encode() {
+                    self.transport
+                        .send(rec.peer_id, Channel::UnreliableSnapshot, encoded);
+                }
+                continue;
             }
             for chunk in filtered.chunks(max_per_pkt) {
                 let msg = NetMessage::StateUpdate {
@@ -312,6 +361,7 @@ pub struct ClientNetStats {
     pub jitter_ms: u64,
     pub interp_delay_ms: u64,
     pub last_server_tick: TickId,
+    pub last_acked_input_tick: TickId,
     pub reconciles: u64,
     pub time_scale: f32,
 }
@@ -336,17 +386,22 @@ pub struct NetClient<T: NetTransport> {
     pub clock: NetClock,
     pub interpolator: SnapshotInterpolator,
     pub predictor: LocalPredictor,
+    pub prop_predictor: PropPredictor,
     pub error_smoother: ErrorSmoother,
     pub target_lead_ticks: i64,
     pub input_redundancy: u64,
     last_ping_ms: u64,
     last_hello_ms: u64,
+    session_nonce: u64,
     client_name: String,
     pending_map_reset: Option<IncomingMapReset>,
     pending_spawns: Vec<NetSpawnDesc>,
     pending_despawns: Vec<NetId>,
     pending_local_reconcile: Option<(TickId, NetEntityState)>,
-    last_reconciled_server_tick: TickId,
+    pending_prop_reconciles: BTreeMap<NetId, (TickId, NetEntityState)>,
+    predicted_props: BTreeSet<NetId>,
+    auto_predict_player_archetype: Option<u16>,
+    last_reconciled_server_tick: Option<TickId>,
     /// Optional explicit `NetId` for the local predicted entity (auto-detected from spawns or defaults to `NetId(peer_id.0)`).
     pub local_entity_net_id: Option<NetId>,
 }
@@ -364,17 +419,22 @@ impl<T: NetTransport> NetClient<T> {
             clock: NetClock::new(1.0 / 60.0),
             interpolator: SnapshotInterpolator::new(48),
             predictor: LocalPredictor::new(128, 0.14),
+            prop_predictor: PropPredictor::default(),
             error_smoother: ErrorSmoother::new(12.0),
             target_lead_ticks: 3,
             input_redundancy: 8,
             last_ping_ms: 0,
             last_hello_ms: 0,
+            session_nonce: alloc_session_nonce(),
             client_name: "Player".to_string(),
             pending_map_reset: None,
             pending_spawns: Vec::new(),
             pending_despawns: Vec::new(),
             pending_local_reconcile: None,
-            last_reconciled_server_tick: TickId(0),
+            pending_prop_reconciles: BTreeMap::new(),
+            predicted_props: BTreeSet::new(),
+            auto_predict_player_archetype: None,
+            last_reconciled_server_tick: None,
             local_entity_net_id: None,
         }
     }
@@ -382,6 +442,32 @@ impl<T: NetTransport> NetClient<T> {
     /// Explicitly binds which replicated `NetId` represents this client's locally predicted entity.
     pub fn set_local_net_id(&mut self, net_id: NetId) {
         self.local_entity_net_id = Some(net_id);
+    }
+
+    /// Automatically classifies dynamic non-player entities (`is_dynamic && archetype != player_archetype`)
+    /// from incoming `MapSnapshot` / `EntitySpawn` messages as client-predicted props inside `poll()`.
+    pub fn enable_prop_prediction(&mut self, player_archetype: u16) {
+        self.auto_predict_player_archetype = Some(player_archetype);
+    }
+
+    /// Marks a dynamic prop `NetId` as locally simulated by Rapier on the client (reconciled
+    /// via `PropPredictor` + `take_prop_reconciles` instead of delayed `SnapshotInterpolator`).
+    pub fn set_prop_predicted(&mut self, net_id: NetId, predicted: bool) {
+        if predicted {
+            self.predicted_props.insert(net_id);
+            self.interpolator.remove_entity(net_id);
+        } else {
+            self.predicted_props.remove(&net_id);
+            self.prop_predictor.remove_entity(net_id);
+            self.pending_prop_reconciles.remove(&net_id);
+        }
+    }
+
+    /// Drains the latest authoritative states for locally predicted dynamic props.
+    pub fn take_prop_reconciles(&mut self) -> Vec<(TickId, NetEntityState)> {
+        std::mem::take(&mut self.pending_prop_reconciles)
+            .into_values()
+            .collect()
     }
 
     /// Returns the effective `NetId` used for local client-side prediction & reconciliation.
@@ -394,10 +480,13 @@ impl<T: NetTransport> NetClient<T> {
         self.client_name = name.into();
         let msg = NetMessage::Hello {
             client_name: self.client_name.clone(),
+            session_nonce: self.session_nonce,
         };
         if let Ok(encoded) = msg.encode() {
+            // Send over UnreliableInput (retried every 250ms while !connected) so a fast
+            // reconnect from the same SocketAddr is never blocked by stale ReliableOrdered seq.
             self.transport
-                .send(PeerId::SERVER, Channel::ReliableOrdered, encoded);
+                .send(PeerId::SERVER, Channel::UnreliableInput, encoded);
         }
     }
 
@@ -423,10 +512,13 @@ impl<T: NetTransport> NetClient<T> {
     /// Evaluates the latest authoritative state for our local player.
     pub fn take_local_reconcile(&mut self) -> Option<ReconcileResult> {
         let (tick, state) = self.pending_local_reconcile.take()?;
-        if tick <= self.last_reconciled_server_tick && self.last_reconciled_server_tick.0 > 0 {
+        if self
+            .last_reconciled_server_tick
+            .is_some_and(|prev| tick <= prev)
+        {
             return None;
         }
-        self.last_reconciled_server_tick = tick;
+        self.last_reconciled_server_tick = Some(tick);
         let res = self.predictor.evaluate(tick, state);
         if !matches!(res, ReconcileResult::InSync) {
             self.stats.reconciles += 1;
@@ -461,8 +553,8 @@ impl<T: NetTransport> NetClient<T> {
     pub fn poll(&mut self, world: &mut ApproxWorld, now_ms: u64) {
         self.transport.poll(now_ms);
 
-        // Retry Hello every 1s until Welcome arrives (handles starting client before server)
-        if !self.stats.connected && now_ms.saturating_sub(self.last_hello_ms) >= 1000 {
+        // Retry Hello every 250ms until Welcome arrives (handles starting client before server)
+        if !self.stats.connected && now_ms.saturating_sub(self.last_hello_ms) >= 250 {
             self.last_hello_ms = now_ms;
             let name = self.client_name.clone();
             self.send_hello(name);
@@ -493,9 +585,10 @@ impl<T: NetTransport> NetClient<T> {
                     self.stats.connected = true;
                     self.stats.peer_id = peer_id;
                     world.timestep.fixed_dt = fixed_dt;
+                    world.timestep.time_scale = 1.0;
                     self.clock.fixed_dt = fixed_dt;
                     self.clock.reset(server_tick);
-                    self.last_reconciled_server_tick = TickId(0);
+                    self.last_reconciled_server_tick = None;
                     world.tick = TickId(server_tick.0 + self.target_lead_ticks.max(0) as u64);
                 }
                 NetMessage::MapSnapshot {
@@ -506,10 +599,21 @@ impl<T: NetTransport> NetClient<T> {
                     self.map_name = map_name.clone();
                     self.interpolator.clear();
                     self.predictor.clear();
+                    self.prop_predictor.clear();
                     self.error_smoother.clear();
                     self.clock.reset(server_tick);
-                    self.last_reconciled_server_tick = TickId(0);
+                    self.last_reconciled_server_tick = None;
                     self.pending_local_reconcile = None;
+                    self.pending_prop_reconciles.clear();
+                    self.predicted_props.clear();
+                    if let Some(player_arch) = self.auto_predict_player_archetype {
+                        for desc in &spawns {
+                            if desc.is_dynamic && desc.archetype != player_arch {
+                                self.predicted_props.insert(desc.net_id);
+                            }
+                        }
+                    }
+                    world.timestep.time_scale = 1.0;
                     if let Some(lp) = self.local_peer {
                         if let Some(owned) = spawns.iter().find(|s| s.owner == lp) {
                             self.local_entity_net_id = Some(owned.net_id);
@@ -526,10 +630,19 @@ impl<T: NetTransport> NetClient<T> {
                     if self.local_peer == Some(desc.owner) && desc.owner != PeerId::SERVER {
                         self.local_entity_net_id = Some(desc.net_id);
                     }
+                    if let Some(player_arch) = self.auto_predict_player_archetype {
+                        if desc.is_dynamic && desc.archetype != player_arch {
+                            self.predicted_props.insert(desc.net_id);
+                            self.interpolator.remove_entity(desc.net_id);
+                        }
+                    }
                     self.pending_spawns.push(desc);
                 }
                 NetMessage::EntityDespawn(net_id) => {
                     self.interpolator.remove_entity(net_id);
+                    self.predicted_props.remove(&net_id);
+                    self.prop_predictor.remove_entity(net_id);
+                    self.pending_prop_reconciles.remove(&net_id);
                     self.pending_despawns.push(net_id);
                 }
                 NetMessage::Pong { sent_ms, .. } => {
@@ -541,22 +654,31 @@ impl<T: NetTransport> NetClient<T> {
                 }
                 NetMessage::StateUpdate {
                     server_tick,
+                    last_input_tick,
                     states,
-                    ..
                 } => {
                     if server_tick > self.stats.last_server_tick {
                         self.stats.last_server_tick = server_tick;
                     }
+                    if last_input_tick > self.stats.last_acked_input_tick {
+                        self.stats.last_acked_input_tick = last_input_tick;
+                    }
                     self.clock.observe_server_tick(server_tick);
 
-                    // Compute adaptive input lead based on half-RTT + 2 ticks safety margin
-                    let half_rtt_ticks =
-                        ((self.clock.rtt_ms * 0.5) / (self.clock.fixed_dt * 1000.0)).ceil() as i64;
-                    self.target_lead_ticks = (half_rtt_ticks + 2).clamp(2, 16);
+                    // `server_tick` is already `RTT/2` old on arrival, and our `ClientInputs`
+                    // need another `RTT/2` to reach the server -> target `RTT + 2` ticks of lead.
+                    let tick_ms = (self.clock.fixed_dt * 1000.0).max(1.0);
+                    let rtt_ticks = (self.clock.rtt_ms / tick_ms).ceil() as i64;
+                    self.target_lead_ticks = (rtt_ticks + 2).clamp(2, 24);
 
                     let lead = world.tick.0 as i64 - server_tick.0 as i64;
                     let diff = lead - self.target_lead_ticks;
-                    let time_scale = if diff > 2 {
+                    let time_scale = if diff.abs() > 24 {
+                        // Recover immediately from huge window-drag / freeze stalls
+                        world.tick = TickId(server_tick.0 + self.target_lead_ticks as u64);
+                        self.predictor.clear();
+                        1.0
+                    } else if diff > 2 {
                         0.97
                     } else if diff < -2 {
                         1.03
@@ -570,13 +692,14 @@ impl<T: NetTransport> NetClient<T> {
                     world.timestep.time_scale = time_scale;
                     self.stats.time_scale = time_scale;
 
-                    // Separate local player's authoritative state from remote interpolated entities
+                    // Separate local predicted player & predicted props from remote interpolated entities
                     let local_net_id = self.effective_local_net_id();
                     let mut remote_states = Vec::with_capacity(states.len());
                     for st in states {
                         if Some(st.net_id) == local_net_id {
-                            if server_tick > self.last_reconciled_server_tick
-                                || self.last_reconciled_server_tick.0 == 0
+                            if self
+                                .last_reconciled_server_tick
+                                .is_none_or(|prev| server_tick > prev)
                             {
                                 let replace = self
                                     .pending_local_reconcile
@@ -585,6 +708,16 @@ impl<T: NetTransport> NetClient<T> {
                                 if replace {
                                     self.pending_local_reconcile = Some((server_tick, st));
                                 }
+                            }
+                        } else if self.predicted_props.contains(&st.net_id) {
+                            let replace = self
+                                .pending_prop_reconciles
+                                .get(&st.net_id)
+                                .map(|(t, _)| server_tick >= *t)
+                                .unwrap_or(true);
+                            if replace {
+                                self.pending_prop_reconciles
+                                    .insert(st.net_id, (server_tick, st));
                             }
                         } else {
                             remote_states.push(st);
@@ -600,12 +733,18 @@ impl<T: NetTransport> NetClient<T> {
     }
 
     /// Advances the interpolation clock & error smoother by `dt` and returns smooth sampled
-    /// states for all remote players and physics entities.
+    /// states for all remote players and non-predicted entities.
     pub fn sample_remote_entities(&mut self, dt: f32) -> Vec<SampledEntityState> {
         self.clock.advance(dt);
         self.error_smoother.decay(dt);
         self.stats.interp_delay_ms = self.clock.interp_delay_ms();
-        self.interpolator
-            .sample(self.clock.render_tick, self.clock.fixed_dt)
+        let local_nid = self.effective_local_net_id();
+        let mut samples = self
+            .interpolator
+            .sample(self.clock.render_tick, self.clock.fixed_dt);
+        samples.retain(|s| {
+            Some(s.net_id) != local_nid && !self.predicted_props.contains(&s.net_id)
+        });
+        samples
     }
 }

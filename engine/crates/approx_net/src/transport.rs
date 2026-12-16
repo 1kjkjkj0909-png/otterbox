@@ -15,6 +15,9 @@ pub trait NetTransport: Send {
     /// Releases transport-level state (address mapping, retransmit queue, sequence counters)
     /// for a disconnected or timed-out peer so reconnects start cleanly.
     fn disconnect_peer(&mut self, _peer: PeerId) {}
+    /// Resets reliable sequence & retransmit state for an existing peer (e.g. fast reconnect
+    /// from the same `SocketAddr` before server timeout eviction).
+    fn reset_peer_reliable(&mut self, _peer: PeerId) {}
 }
 
 /// Simulated network impairment for `InMemoryNetwork` (latency, jitter, packet loss).
@@ -49,6 +52,7 @@ struct InMemoryHubInner {
     rng: DeterministicRng,
     in_flight: Vec<InFlightPacket>,
     inboxes: BTreeMap<PeerId, VecDeque<(PeerId, Channel, Vec<u8>)>>,
+    last_reliable_deliver_ms: BTreeMap<(PeerId, PeerId), u64>,
     peers: Vec<PeerId>,
 }
 
@@ -66,6 +70,7 @@ impl InMemoryNetwork {
                 rng: DeterministicRng::new(seed),
                 in_flight: Vec::new(),
                 inboxes: BTreeMap::new(),
+                last_reliable_deliver_ms: BTreeMap::new(),
                 peers: Vec::new(),
             })),
         }
@@ -119,8 +124,20 @@ impl NetTransport for InMemoryTransport {
         } else {
             0
         };
-        let deliver_at_ms =
+        let mut deliver_at_ms =
             self.now_ms + guard.conditioner.latency_ms + jitter + extra_reliable_delay;
+        if channel == Channel::ReliableOrdered {
+            // Preserve strict FIFO ordering on ReliableOrdered even with jitter
+            let prev = guard
+                .last_reliable_deliver_ms
+                .get(&(self.peer_id, to))
+                .copied()
+                .unwrap_or(0);
+            deliver_at_ms = deliver_at_ms.max(prev);
+            guard
+                .last_reliable_deliver_ms
+                .insert((self.peer_id, to), deliver_at_ms);
+        }
         guard.in_flight.push(InFlightPacket {
             deliver_at_ms,
             from: self.peer_id,
@@ -173,7 +190,23 @@ impl NetTransport for InMemoryTransport {
 
     fn disconnect_peer(&mut self, peer: PeerId) {
         let mut guard = self.hub.inner.lock().unwrap();
-        guard.in_flight.retain(|pkt| pkt.to != peer);
+        guard.in_flight.retain(|pkt| pkt.to != peer && pkt.from != peer);
+        if let Some(inbox) = guard.inboxes.get_mut(&peer) {
+            inbox.clear();
+        }
+        guard
+            .last_reliable_deliver_ms
+            .retain(|&(from, to), _| from != peer && to != peer);
+    }
+
+    fn reset_peer_reliable(&mut self, peer: PeerId) {
+        let mut guard = self.hub.inner.lock().unwrap();
+        guard
+            .in_flight
+            .retain(|pkt| !(pkt.channel == Channel::ReliableOrdered && (pkt.to == peer || pkt.from == peer)));
+        guard
+            .last_reliable_deliver_ms
+            .retain(|&(from, to), _| from != peer && to != peer);
     }
 }
 
@@ -194,6 +227,7 @@ struct PendingReliable {
     to: PeerId,
     frame: Vec<u8>,
     last_sent_ms: u64,
+    retry_count: u8,
 }
 
 struct FragAssembly {
@@ -339,6 +373,7 @@ impl UdpTransport {
                 to,
                 frame,
                 last_sent_ms: self.now_ms,
+                retry_count: 0,
             });
         } else {
             let frame = Self::build_frame(channel, 0, 0, 0, frag_id, frag_idx, frag_count, chunk);
@@ -549,17 +584,22 @@ impl NetTransport for UdpTransport {
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                // On Windows, a disconnected client triggers WSAECONNRESET on the shared server socket;
+                // ignore it so we keep draining datagrams from all other healthy peers.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
                 Err(_) => break,
             }
         }
 
-        // 2) Retransmit unacknowledged reliable packets
+        // 2) Retransmit unacknowledged reliable packets with exponential backoff (65ms..520ms)
         for pending in &mut self.pending_reliable {
-            if now_ms.saturating_sub(pending.last_sent_ms) >= RETRANSMIT_MS {
+            let backoff_ms = RETRANSMIT_MS << pending.retry_count.min(3);
+            if now_ms.saturating_sub(pending.last_sent_ms) >= backoff_ms {
                 if let Some(&addr) = self.peer_to_addr.get(&pending.to) {
                     let _ = self.socket.send_to(&pending.frame, addr);
                 }
                 pending.last_sent_ms = now_ms;
+                pending.retry_count = pending.retry_count.saturating_add(1);
             }
         }
 
@@ -580,6 +620,10 @@ impl NetTransport for UdpTransport {
         if let Some(addr) = self.peer_to_addr.remove(&peer) {
             self.addr_to_peer.remove(&addr);
         }
+        self.reset_peer_reliable(peer);
+    }
+
+    fn reset_peer_reliable(&mut self, peer: PeerId) {
         self.next_reliable_seq.remove(&peer);
         self.expected_reliable_seq.remove(&peer);
         self.reliable_ooo_buf.remove(&peer);

@@ -65,6 +65,8 @@ impl PlayerInput {
 pub struct InputLog {
     entries: BTreeMap<(TickId, PlayerId), PlayerInput>,
     latest_per_player: BTreeMap<PlayerId, PlayerInput>,
+    #[serde(default)]
+    latest_tick_per_player: BTreeMap<PlayerId, TickId>,
     max_history_ticks: u64,
 }
 
@@ -73,6 +75,7 @@ impl InputLog {
         Self {
             entries: BTreeMap::new(),
             latest_per_player: BTreeMap::new(),
+            latest_tick_per_player: BTreeMap::new(),
             max_history_ticks,
         }
     }
@@ -80,7 +83,15 @@ impl InputLog {
     pub fn record(&mut self, tick: TickId, player: PlayerId, input: PlayerInput) {
         let sanitized = input.sanitize();
         self.entries.insert((tick, player), sanitized);
-        self.latest_per_player.insert(player, sanitized);
+        let should_update_latest = self
+            .latest_tick_per_player
+            .get(&player)
+            .map(|&prev_tick| tick >= prev_tick)
+            .unwrap_or(true);
+        if should_update_latest {
+            self.latest_tick_per_player.insert(player, tick);
+            self.latest_per_player.insert(player, sanitized);
+        }
         if self.max_history_ticks > 0 && tick.0 > self.max_history_ticks {
             let cutoff = TickId(tick.0 - self.max_history_ticks);
             self.prune_before(cutoff);
@@ -92,12 +103,27 @@ impl InputLog {
     }
 
     /// Returns exact input for `(tick, player)`, or falls back to the player's latest known input
-    /// (useful for client prediction / missing packet tolerance).
+    /// recorded at or before `tick` (never leaks future buffered inputs backward in time).
     pub fn get_or_latest(&self, tick: TickId, player: PlayerId) -> PlayerInput {
+        if let Some(&exact) = self.entries.get(&(tick, player)) {
+            return exact;
+        }
+        if self
+            .latest_tick_per_player
+            .get(&player)
+            .is_some_and(|&lt| lt <= tick)
+        {
+            return self
+                .latest_per_player
+                .get(&player)
+                .copied()
+                .unwrap_or_default();
+        }
         self.entries
-            .get(&(tick, player))
-            .or_else(|| self.latest_per_player.get(&player))
-            .copied()
+            .range(..=(tick, player))
+            .rev()
+            .find(|(&(_, p), _)| p == player)
+            .map(|(_, &inp)| inp)
             .unwrap_or_default()
     }
 
@@ -134,5 +160,6 @@ impl InputLog {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.latest_per_player.clear();
+        self.latest_tick_per_player.clear();
     }
 }

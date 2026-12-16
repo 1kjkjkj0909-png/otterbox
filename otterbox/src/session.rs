@@ -4,6 +4,7 @@
 use crate::arena::{
     collect_all_spawns, collect_dynamic_states, ensure_camera_and_sun, ensure_player_entity,
     register_arena_systems, spawn_from_desc, LocalSimulationRole, NewlySpawnedQueue,
+    ReplicatedMeta, ARCH_PLAYER,
 };
 use crate::maps::{load_map, spawn_dynamic_batch};
 use approximate::core::{BTN_FIRE, BTN_JUMP, BTN_SPRINT};
@@ -132,8 +133,161 @@ enum ActiveMode {
         net_client: Box<NetClient<UdpTransport>>,
         hosted_server: Option<HostedServerHandle>,
         addr: SocketAddr,
-        last_sent_input: PlayerInput,
     },
+}
+
+#[derive(Debug, Clone)]
+struct FollowCameraConfig {
+    active: bool,
+    local_player_id: u32,
+    yaw: f32,
+    pitch: f32,
+    smooth_pos: Option<Vec3>,
+    smooth_target: Option<Vec3>,
+}
+
+impl Default for FollowCameraConfig {
+    fn default() -> Self {
+        Self {
+            active: false,
+            local_player_id: 1,
+            yaw: 0.0,
+            pitch: -0.32,
+            smooth_pos: None,
+            smooth_target: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingLocalInput {
+    tick: TickId,
+    input: PlayerInput,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PostPhysicsPredictedFrame {
+    tick: TickId,
+    input: PlayerInput,
+    position: Vec3,
+    velocity: Vec3,
+}
+
+#[derive(Debug, Default)]
+struct PostPhysicsPropFrames {
+    tick: TickId,
+    frames: Vec<(NetId, Vec3, Quat, Vec3)>,
+}
+
+/// Ensures `Stage::PostPhysics` systems exist in any `Schedule` that hosts `otterbox`
+/// (updates `CameraMode::Follow` AFTER physics moves the player and captures post-physics
+/// prediction state for exact tick-aligned server reconciliation).
+pub fn register_session_post_physics(world: &mut ApproxWorld, schedule: &mut ScheduleBuilder) {
+    world.resources.insert(FollowCameraConfig::default());
+    schedule.add_exclusive_fn(Stage::PostPhysics, "otterbox::post_physics_sync", |world| {
+        // 1) Capture post-physics local player & moving dynamic prop states for tick-exact predictors
+        if let Some(pending) = world.resources.remove::<PendingLocalInput>() {
+            let mut found_state = None;
+            let target_nid = world
+                .resources
+                .get::<FollowCameraConfig>()
+                .map(|c| c.local_player_id);
+
+            let mut prop_frames = Vec::new();
+            for (_, (nid, meta, tf, vel)) in world
+                .ecs
+                .query::<(&NetId, &ReplicatedMeta, &Transform, &Velocity)>()
+                .iter()
+            {
+                if Some(nid.0) == target_nid {
+                    found_state = Some((tf.position, vel.linear));
+                } else if meta.is_dynamic
+                    && meta.archetype != ARCH_PLAYER
+                    && (vel.linear.length_squared() > 1e-4
+                        || vel.angular.length_squared() > 1e-4)
+                {
+                    prop_frames.push((*nid, tf.position, tf.rotation, vel.linear));
+                }
+            }
+            if let Some((pos, vel)) = found_state {
+                world.resources.insert(PostPhysicsPredictedFrame {
+                    tick: pending.tick,
+                    input: pending.input,
+                    position: pos,
+                    velocity: vel,
+                });
+            }
+            if !prop_frames.is_empty() {
+                world.resources.insert(PostPhysicsPropFrames {
+                    tick: pending.tick,
+                    frames: prop_frames,
+                });
+            }
+        }
+
+        // 2) Update follow camera AFTER physics & ErrorSmoother offset so camera never lags behind
+        let Some(mut cfg) = world.resources.remove::<FollowCameraConfig>() else {
+            return;
+        };
+        if cfg.active {
+            let error_offset = world
+                .resources
+                .get::<ErrorSmoother>()
+                .map(|sm| sm.offset_for(NetId(cfg.local_player_id)))
+                .unwrap_or(Vec3::ZERO);
+
+            let target_pos = world
+                .ecs
+                .query::<(&NetId, &Transform)>()
+                .iter()
+                .find(|(_, (n, _))| n.0 == cfg.local_player_id)
+                .map(|(_, (_, t))| t.position + error_offset);
+
+            if let Some(p) = target_pos {
+                let orbit_rot = Quat::from_euler(
+                    approximate::glam::EulerRot::YXZ,
+                    cfg.yaw,
+                    cfg.pitch,
+                    0.0,
+                );
+                let offset = orbit_rot * Vec3::new(0.0, 0.0, 10.5);
+                let desired_pos = p + Vec3::Y * 1.8 + offset;
+                let desired_target = p + Vec3::Y * 0.9;
+                let dt = world.timestep.fixed_dt;
+                // Keep X/Z tightly locked to the player (render-thread alpha already interpolates
+                // frames smoothly), while gently damping vertical bounce on jumps/landings.
+                let k_xz = 1.0 - (-45.0 * dt).exp();
+                let k_y = 1.0 - (-24.0 * dt).exp();
+
+                let cam_pos = match cfg.smooth_pos {
+                    Some(prev) if (prev - desired_pos).length() < 12.0 => Vec3::new(
+                        prev.x + (desired_pos.x - prev.x) * k_xz,
+                        prev.y + (desired_pos.y - prev.y) * k_y,
+                        prev.z + (desired_pos.z - prev.z) * k_xz,
+                    ),
+                    _ => desired_pos,
+                };
+                let cam_target = match cfg.smooth_target {
+                    Some(prev) if (prev - desired_target).length() < 12.0 => Vec3::new(
+                        prev.x + (desired_target.x - prev.x) * k_xz,
+                        prev.y + (desired_target.y - prev.y) * k_y,
+                        prev.z + (desired_target.z - prev.z) * k_xz,
+                    ),
+                    _ => desired_target,
+                };
+                cfg.smooth_pos = Some(cam_pos);
+                cfg.smooth_target = Some(cam_target);
+
+                for (_, (cam, tf)) in world.ecs.query_mut::<(&Camera, &mut Transform)>() {
+                    if cam.active {
+                        *tf = Transform::from_position(cam_pos).looking_at(cam_target, Vec3::Y);
+                        break;
+                    }
+                }
+            }
+        }
+        world.resources.insert(cfg);
+    });
 }
 
 pub struct SessionRuntime {
@@ -144,8 +298,6 @@ pub struct SessionRuntime {
     fly_cam: FlyCameraController,
     follow_yaw: f32,
     follow_pitch: f32,
-    smooth_cam_pos: Option<Vec3>,
-    smooth_cam_target: Option<Vec3>,
 }
 
 impl SessionRuntime {
@@ -164,8 +316,6 @@ impl SessionRuntime {
             fly_cam: FlyCameraController::default(),
             follow_yaw: 0.0,
             follow_pitch: -0.32,
-            smooth_cam_pos: None,
-            smooth_cam_target: None,
         };
         (handle, runtime)
     }
@@ -191,6 +341,14 @@ impl SessionRuntime {
         world.ecs.clear();
         world.input_log.clear();
         world.snapshots.clear();
+        let _ = world.resources.remove::<PendingLocalInput>();
+        let _ = world.resources.remove::<PostPhysicsPredictedFrame>();
+        let _ = world.resources.remove::<PostPhysicsPropFrames>();
+        if let Some(cfg) = world.resources.get_mut::<FollowCameraConfig>() {
+            cfg.active = false;
+            cfg.smooth_pos = None;
+            cfg.smooth_target = None;
+        }
         world
             .resources
             .insert(PhysicsWorld::new(Vec3::new(0.0, -9.81, 0.0)));
@@ -231,6 +389,7 @@ impl SessionRuntime {
                                     ensure_camera_and_sun(world);
 
                                     let mut net_client = NetClient::new(transport);
+                                    net_client.enable_prop_prediction(ARCH_PLAYER);
                                     net_client.send_hello("Host");
 
                                     let lan_ip = detect_lan_ipv4()
@@ -259,7 +418,6 @@ impl SessionRuntime {
                                         net_client: Box::new(net_client),
                                         hosted_server: Some(srv_handle),
                                         addr: bound_addr,
-                                        last_sent_input: PlayerInput::default(),
                                     };
                                 }
                                 Err(e) => {
@@ -289,6 +447,7 @@ impl SessionRuntime {
                             ensure_camera_and_sun(world);
 
                             let mut net_client = NetClient::new(transport);
+                            net_client.enable_prop_prediction(ARCH_PLAYER);
                             net_client.send_hello("Friend");
 
                             self.push_log(false, format!("INFO CONNECTING TO {addr}..."));
@@ -296,7 +455,6 @@ impl SessionRuntime {
                                 net_client: Box::new(net_client),
                                 hosted_server: None,
                                 addr,
-                                last_sent_input: PlayerInput::default(),
                             };
                         }
                         Err(e) => {
@@ -435,16 +593,33 @@ impl SessionRuntime {
 
         // 3) Step active mode
         match &mut self.mode {
-            ActiveMode::Idle => {}
+            ActiveMode::Idle => {
+                if let Some(cfg) = world.resources.get_mut::<FollowCameraConfig>() {
+                    cfg.active = false;
+                }
+            }
             ActiveMode::SoloTest { .. } => {
                 world.input_log.record(world.tick, PlayerId(1), player_inp);
                 self.update_camera(world, input, 1);
             }
             ActiveMode::Client {
                 net_client,
-                last_sent_input,
                 ..
             } => {
+                // Record post-physics predicted frames from the PREVIOUS tick before reconciling
+                if let Some(frame) = world.resources.remove::<PostPhysicsPredictedFrame>() {
+                    net_client
+                        .predictor
+                        .record(frame.tick, frame.input, frame.position, frame.velocity);
+                }
+                if let Some(prop_batch) = world.resources.remove::<PostPhysicsPropFrames>() {
+                    for (nid, pos, rot, vel) in prop_batch.frames {
+                        net_client
+                            .prop_predictor
+                            .record(prop_batch.tick, nid, pos, rot, vel);
+                    }
+                }
+
                 net_client.poll(world, now_ms);
                 let my_peer = net_client.local_peer;
 
@@ -467,6 +642,9 @@ impl SessionRuntime {
 
                     for desc in &reset.spawns {
                         spawn_from_desc(world, desc, my_peer);
+                        if desc.is_dynamic && desc.archetype != ARCH_PLAYER {
+                            net_client.set_prop_predicted(desc.net_id, true);
+                        }
                     }
                     deferred_log = Some(format!(
                         "OK   SYNCED MAP `{}` ({} entities)",
@@ -478,6 +656,9 @@ impl SessionRuntime {
                 // B) Handle incremental reliable spawns & despawns (friends joining, F-crates, etc.)
                 for desc in net_client.take_spawns() {
                     spawn_from_desc(world, &desc, my_peer);
+                    if desc.is_dynamic && desc.archetype != ARCH_PLAYER {
+                        net_client.set_prop_predicted(desc.net_id, true);
+                    }
                 }
                 for despawn_id in net_client.take_despawns() {
                     let found: Option<Entity> = world
@@ -552,56 +733,82 @@ impl SessionRuntime {
                                 }
                                 ReconcileResult::SoftReconcile {
                                     authoritative,
-                                    pending_inputs,
+                                    delta_pos,
+                                    delta_vel,
+                                    ..
                                 } => {
-                                    let pre_pos = world
-                                        .ecs
-                                        .get::<&Transform>(entity)
-                                        .map(|t| t.position)
-                                        .unwrap_or_else(|_| authoritative.position());
-
-                                    // Fast kinematic replay of pending unacknowledged inputs from authoritative pose
+                                    // Apply collision-preserving damped offset instead of discarding
+                                    // Rapier's contact resolution over boxes, ramps, and platforms!
+                                    let applied_pos = delta_pos * 0.55;
                                     let mut pos = authoritative.position();
-                                    let mut vel = authoritative.linear_velocity();
-                                    for (_t, inp) in &pending_inputs {
-                                        let yaw_rot = Quat::from_rotation_y(inp.yaw);
-                                        let fwd = yaw_rot * Vec3::NEG_Z;
-                                        let right = yaw_rot * Vec3::X;
-                                        let mut wish =
-                                            fwd * (-inp.move_axis[1]) + right * inp.move_axis[0];
-                                        if wish.length_squared() > 1e-4 {
-                                            wish = wish.normalize();
-                                        }
-                                        let speed =
-                                            if inp.is_pressed(BTN_SPRINT) { 12.0 } else { 7.5 };
-                                        let accel = if wish.length_squared() > 0.01 {
-                                            16.0
-                                        } else {
-                                            11.0
-                                        };
-                                        let k = 1.0 - (-accel * dt).exp();
-                                        vel.x += (wish.x * speed - vel.x) * k;
-                                        vel.z += (wish.z * speed - vel.z) * k;
-                                        vel.y -= 9.81 * dt;
-                                        pos += vel * dt;
-                                        if pos.y < 0.48 {
-                                            pos.y = 0.48;
-                                            vel.y = vel.y.max(0.0);
-                                        }
-                                    }
-
-                                    let rot = authoritative.rotation();
                                     if let Ok(mut tf) = world.ecs.get::<&mut Transform>(entity) {
-                                        tf.position = pos;
+                                        tf.position += applied_pos;
+                                        pos = tf.position;
                                     }
+                                    let mut vel = authoritative.linear_velocity();
                                     if let Ok(mut v) = world.ecs.get::<&mut Velocity>(entity) {
-                                        v.linear = vel;
+                                        v.linear += delta_vel * 0.45;
+                                        vel = v.linear;
                                     }
+                                    let rot = authoritative.rotation();
                                     phys.set_body_state(entity, pos, rot, vel, Vec3::ZERO);
 
-                                    // Smooth out the correction visually over ~80ms!
-                                    net_client.error_smoother.add_error(my_nid, pre_pos - pos);
+                                    net_client.predictor.shift_history(applied_pos);
+                                    net_client
+                                        .error_smoother
+                                        .add_error(my_nid, -applied_pos);
                                 }
+                            }
+                        }
+                    }
+
+                    // E2) Softly reconcile locally predicted dynamic props (0ms push, zero rubber-band!)
+                    let lead_ticks = net_client.target_lead_ticks.max(0) as f32;
+                    for (srv_tick, auth) in net_client.take_prop_reconciles() {
+                        if let Some(&entity) = net_map.get(&auth.net_id) {
+                            let cur_pos = world
+                                .ecs
+                                .get::<&Transform>(entity)
+                                .map(|t| t.position)
+                                .unwrap_or_else(|_| auth.position());
+                            let cur_rot = world
+                                .ecs
+                                .get::<&Transform>(entity)
+                                .map(|t| t.rotation)
+                                .unwrap_or_else(|_| auth.rotation());
+                            let cur_vel = world
+                                .ecs
+                                .get::<&Velocity>(entity)
+                                .map(|v| v.linear)
+                                .unwrap_or_else(|_| auth.linear_velocity());
+
+                            if let Some(corr) = net_client.prop_predictor.evaluate(
+                                srv_tick,
+                                auth,
+                                lead_ticks,
+                                dt,
+                                cur_pos,
+                                cur_rot,
+                                cur_vel,
+                            ) {
+                                if let Ok(mut tf) = world.ecs.get::<&mut Transform>(entity) {
+                                    tf.position = corr.position;
+                                    tf.rotation = corr.rotation;
+                                }
+                                if let Ok(mut v) = world.ecs.get::<&mut Velocity>(entity) {
+                                    v.linear = corr.linear_velocity;
+                                    v.angular = corr.angular_velocity;
+                                }
+                                phys.set_body_state(
+                                    entity,
+                                    corr.position,
+                                    corr.rotation,
+                                    corr.linear_velocity,
+                                    corr.angular_velocity,
+                                );
+                                net_client
+                                    .error_smoother
+                                    .add_error(auth.net_id, corr.visual_error_delta);
                             }
                         }
                     }
@@ -614,25 +821,14 @@ impl SessionRuntime {
                     *sm = net_client.error_smoother.clone();
                 }
 
-                // G) Record local prediction & send redundant inputs over UDP
+                // G) Queue current tick input so Stage::PostPhysics records the exact post-physics
+                //    predicted pose for `world.tick`, then send redundant inputs over UDP.
                 if let Some(my_nid) = local_nid {
-                    if let Some(&entity) = net_map.get(&my_nid) {
-                        let cur_pos = world
-                            .ecs
-                            .get::<&Transform>(entity)
-                            .map(|t| t.position)
-                            .unwrap_or(Vec3::ZERO);
-                        let cur_vel = world
-                            .ecs
-                            .get::<&Velocity>(entity)
-                            .map(|v| v.linear)
-                            .unwrap_or(Vec3::ZERO);
-                        net_client
-                            .predictor
-                            .record(world.tick, *last_sent_input, cur_pos, cur_vel);
-                    }
+                    world.resources.insert(PendingLocalInput {
+                        tick: world.tick,
+                        input: player_inp,
+                    });
                     net_client.record_and_send_input(world, player_inp);
-                    *last_sent_input = player_inp;
                     self.update_camera(world, input, my_nid.0);
                 }
             }
@@ -704,6 +900,9 @@ impl SessionRuntime {
     fn update_camera(&mut self, world: &mut ApproxWorld, input: &LiveInput, local_player_id: u32) {
         match self.camera_mode {
             CameraMode::Free => {
+                if let Some(cfg) = world.resources.get_mut::<FollowCameraConfig>() {
+                    cfg.active = false;
+                }
                 let mut inp_copy = input.clone();
                 let dt = world.timestep.fixed_dt;
                 for (_, (cam, tf)) in world.ecs.query_mut::<(&Camera, &mut Transform)>() {
@@ -714,47 +913,11 @@ impl SessionRuntime {
                 }
             }
             CameraMode::Follow => {
-                let target_pos = world
-                    .ecs
-                    .query::<(&NetId, &Transform)>()
-                    .iter()
-                    .find(|(_, (n, _))| n.0 == local_player_id)
-                    .map(|(_, (_, t))| t.position);
-
-                if let Some(p) = target_pos {
-                    let orbit_rot = Quat::from_euler(
-                        approximate::glam::EulerRot::YXZ,
-                        self.follow_yaw,
-                        self.follow_pitch,
-                        0.0,
-                    );
-                    let offset = orbit_rot * Vec3::new(0.0, 0.0, 10.5);
-                    let desired_pos = p + Vec3::Y * 1.8 + offset;
-                    let desired_target = p + Vec3::Y * 0.9;
-                    let dt = world.timestep.fixed_dt;
-                    let k = 1.0 - (-14.0 * dt).exp();
-
-                    let cam_pos = match self.smooth_cam_pos {
-                        Some(prev) if (prev - desired_pos).length() < 12.0 => {
-                            prev.lerp(desired_pos, k)
-                        }
-                        _ => desired_pos,
-                    };
-                    let cam_target = match self.smooth_cam_target {
-                        Some(prev) if (prev - desired_target).length() < 12.0 => {
-                            prev.lerp(desired_target, k)
-                        }
-                        _ => desired_target,
-                    };
-                    self.smooth_cam_pos = Some(cam_pos);
-                    self.smooth_cam_target = Some(cam_target);
-
-                    for (_, (cam, tf)) in world.ecs.query_mut::<(&Camera, &mut Transform)>() {
-                        if cam.active {
-                            *tf = Transform::from_position(cam_pos).looking_at(cam_target, Vec3::Y);
-                            break;
-                        }
-                    }
+                if let Some(cfg) = world.resources.get_mut::<FollowCameraConfig>() {
+                    cfg.active = true;
+                    cfg.local_player_id = local_player_id;
+                    cfg.yaw = self.follow_yaw;
+                    cfg.pitch = self.follow_pitch;
                 }
             }
         }
@@ -802,7 +965,13 @@ fn start_hosted_server(
     let thread = std::thread::Builder::new()
         .name("otterbox-udp-server".to_string())
         .spawn(move || {
-            let mut server = NetServer::new(transport, ServerConfig::default());
+            let mut server = NetServer::new(
+                transport,
+                ServerConfig {
+                    snapshot_every_n_ticks: 1,
+                    ..Default::default()
+                },
+            );
             server.map_name = initial_map.clone();
 
             let mut world = ApproxWorld::new(WorldId(0)).with_hz(60.0);
@@ -879,6 +1048,7 @@ fn start_hosted_server(
 
                 let steps = world.timestep.accumulate(dt);
                 for _ in 0..steps {
+                    let simulated_tick = world.tick;
                     schedule.run_tick(&mut world, false);
 
                     // Broadcast any crates thrown with [F] during this tick
@@ -888,9 +1058,9 @@ fn start_hosted_server(
                         }
                     }
 
-                    // Broadcast compact dynamic entity states (30 Hz, MTU-safe chunks)
+                    // Broadcast compact dynamic entity states tagged with the tick just simulated
                     let states = collect_dynamic_states(&world);
-                    server.broadcast_state_update(world.tick, &states);
+                    server.broadcast_state_update(simulated_tick, &states);
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -925,6 +1095,7 @@ mod mp_camera_tests {
         let mut sb = ScheduleBuilder::new();
         CorePlugin.build(&mut world, &mut sb);
         register_arena_systems(&mut world, &mut sb, true);
+        register_session_post_physics(&mut world, &mut sb);
         let mut schedule = sb.build();
         handle.send(SessionCommand::Host { port: 0, map: "arena".to_string() });
 
@@ -946,5 +1117,294 @@ mod mp_camera_tests {
         }
         for s in &samples { println!("{s:?}"); }
         rt.stop_current(&mut world);
+    }
+
+    #[test]
+    fn host_session_sprint_camera_tracks_player_without_lag_or_reconcile_fight() {
+        let (handle, mut rt) = SessionRuntime::create();
+        let mut world = ApproxWorld::new(WorldId(1)).with_hz(60.0);
+        let mut sb = ScheduleBuilder::new();
+        CorePlugin.build(&mut world, &mut sb);
+        register_arena_systems(&mut world, &mut sb, true);
+        register_session_post_physics(&mut world, &mut sb);
+        let mut schedule = sb.build();
+        handle.send(SessionCommand::Host {
+            port: 0,
+            map: "arena".to_string(),
+        });
+
+        let start = Instant::now();
+        // Wait for local client handshake + MapSnapshot
+        let idle_input = LiveInput::default();
+        for _ in 0..60 {
+            let now_ms = start.elapsed().as_millis() as u64;
+            rt.tick(&mut world, &idle_input, now_ms);
+            schedule.run_tick(&mut world, false);
+            if handle.snapshot_status().connected
+                && world.ecs.query::<&NetId>().iter().any(|(_, n)| n.0 == 1)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        assert!(handle.snapshot_status().connected);
+
+        let initial_z = world
+            .ecs
+            .query::<(&NetId, &Transform)>()
+            .iter()
+            .find(|(_, (n, _))| n.0 == 1)
+            .map(|(_, (_, t))| t.position.z)
+            .expect("player spawned");
+
+        // Sprint forward for 90 ticks (~1.5s at 12 m/s)
+        let mut sprint_input = LiveInput::default();
+        sprint_input.pressed_keys.insert(KeyCode::KeyW);
+        sprint_input.pressed_keys.insert(KeyCode::ShiftLeft);
+
+        let mut max_xz_lag = 0.0f32;
+        for _ in 0..90 {
+            let now_ms = start.elapsed().as_millis() as u64;
+            rt.tick(&mut world, &sprint_input, now_ms);
+            schedule.run_tick(&mut world, false);
+
+            let p = world
+                .ecs
+                .query::<(&NetId, &Transform)>()
+                .iter()
+                .find(|(_, (n, _))| n.0 == 1)
+                .map(|(_, (_, t))| t.position)
+                .unwrap();
+            let c = world
+                .ecs
+                .query::<(&Camera, &Transform)>()
+                .iter()
+                .find(|(_, (c, _))| c.active)
+                .map(|(_, (_, t))| t.position)
+                .unwrap();
+            let err_off = world
+                .resources
+                .get::<ErrorSmoother>()
+                .map(|sm| sm.offset_for(NetId(1)))
+                .unwrap_or(Vec3::ZERO);
+
+            // Expected orbit offset at follow_yaw=0, follow_pitch=-0.32 around visual player pos
+            let orbit = Quat::from_euler(approximate::glam::EulerRot::YXZ, 0.0, -0.32, 0.0)
+                * Vec3::new(0.0, 0.0, 10.5);
+            let visual_p = p + err_off;
+            let ideal_cam = visual_p + Vec3::Y * 1.8 + orbit;
+            let xz_err = ((c.x - ideal_cam.x).powi(2) + (c.z - ideal_cam.z).powi(2)).sqrt();
+            max_xz_lag = max_xz_lag.max(xz_err);
+
+            std::thread::sleep(Duration::from_millis(16));
+        }
+
+        let final_z = world
+            .ecs
+            .query::<(&NetId, &Transform)>()
+            .iter()
+            .find(|(_, (n, _))| n.0 == 1)
+            .map(|(_, (_, t))| t.position.z)
+            .unwrap();
+        rt.stop_current(&mut world);
+
+        assert!(
+            initial_z - final_z > 8.0,
+            "Player should have sprinted forward significantly: initial_z={initial_z}, final_z={final_z}"
+        );
+        assert!(
+            max_xz_lag < 0.30,
+            "Camera XZ lag behind sprinting player was too large: {max_xz_lag:.3}m"
+        );
+    }
+
+    #[test]
+    fn host_session_boxes_are_dynamic_for_zero_latency_pushing() {
+        let (handle, mut rt) = SessionRuntime::create();
+        let mut world = ApproxWorld::new(WorldId(1)).with_hz(60.0);
+        let mut sb = ScheduleBuilder::new();
+        CorePlugin.build(&mut world, &mut sb);
+        register_arena_systems(&mut world, &mut sb, true);
+        register_session_post_physics(&mut world, &mut sb);
+        let mut schedule = sb.build();
+        handle.send(SessionCommand::Host {
+            port: 0,
+            map: "cubes".to_string(),
+        });
+
+        let start = Instant::now();
+        let idle = LiveInput::default();
+        for _ in 0..80 {
+            let now_ms = start.elapsed().as_millis() as u64;
+            rt.tick(&mut world, &idle, now_ms);
+            schedule.run_tick(&mut world, false);
+            if handle.snapshot_status().connected
+                && world.ecs.query::<&NetId>().iter().any(|(_, n)| n.0 == 1)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        assert!(handle.snapshot_status().connected);
+
+        // Verify all dynamic cubes on client are RigidBody::dynamic() (pushable at 0ms!)
+        let mut box_count = 0usize;
+        let mut kinematic_boxes = 0usize;
+        for (_, (meta, rb)) in world.ecs.query::<(&ReplicatedMeta, &RigidBody)>().iter() {
+            if meta.is_dynamic && meta.archetype != ARCH_PLAYER {
+                box_count += 1;
+                if rb.body_type != RigidBodyType::Dynamic {
+                    kinematic_boxes += 1;
+                }
+            }
+        }
+        rt.stop_current(&mut world);
+        assert!(box_count > 100, "Expected cubes map dynamic boxes, got {box_count}");
+        assert_eq!(
+            kinematic_boxes, 0,
+            "Dynamic props on client must be RigidBody::dynamic() for zero-latency pushing"
+        );
+    }
+
+    #[test]
+    fn two_real_udp_clients_sync_boxes_and_camera_smoothly() {
+        // Real Host (Server + Client 1) + Real Client 2 over UDP on 127.0.0.1
+        let (h1, mut rt1) = SessionRuntime::create();
+        let mut w1 = ApproxWorld::new(WorldId(1)).with_hz(60.0);
+        let mut sb1 = ScheduleBuilder::new();
+        CorePlugin.build(&mut w1, &mut sb1);
+        register_arena_systems(&mut w1, &mut sb1, true);
+        register_session_post_physics(&mut w1, &mut sb1);
+        let mut s1 = sb1.build();
+
+        let (h2, mut rt2) = SessionRuntime::create();
+        let mut w2 = ApproxWorld::new(WorldId(2)).with_hz(60.0);
+        let mut sb2 = ScheduleBuilder::new();
+        CorePlugin.build(&mut w2, &mut sb2);
+        register_arena_systems(&mut w2, &mut sb2, true);
+        register_session_post_physics(&mut w2, &mut sb2);
+        let mut s2 = sb2.build();
+
+        h1.send(SessionCommand::Host {
+            port: 0,
+            map: "arena".to_string(),
+        });
+
+        let start = Instant::now();
+        let idle = LiveInput::default();
+        let mut server_addr: Option<SocketAddr> = None;
+        for _ in 0..80 {
+            let now_ms = start.elapsed().as_millis() as u64;
+            rt1.tick(&mut w1, &idle, now_ms);
+            s1.run_tick(&mut w1, false);
+            let st1 = h1.snapshot_status();
+            if st1.connected && !st1.bind_info.is_empty() {
+                if let Ok(addr) = st1.bind_info.parse::<SocketAddr>() {
+                    server_addr = Some(SocketAddr::from(([127, 0, 0, 1], addr.port())));
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let srv_addr = server_addr.expect("Host should bind and connect");
+
+        h2.send(SessionCommand::Connect { addr: srv_addr });
+        for _ in 0..80 {
+            let now_ms = start.elapsed().as_millis() as u64;
+            rt1.tick(&mut w1, &idle, now_ms);
+            s1.run_tick(&mut w1, false);
+            rt2.tick(&mut w2, &idle, now_ms);
+            s2.run_tick(&mut w2, false);
+            let st2 = h2.snapshot_status();
+            if st2.connected && w2.ecs.query::<&NetId>().iter().any(|(_, n)| n.0 == 2) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+
+        // Both clients move, push boxes, and throw a crate with [F] for 120 ticks (2 sec)
+        let mut inp1 = LiveInput::default();
+        inp1.pressed_keys.insert(KeyCode::KeyW);
+        inp1.pressed_keys.insert(KeyCode::ShiftLeft);
+        let mut inp2 = LiveInput::default();
+        inp2.pressed_keys.insert(KeyCode::KeyW);
+        inp2.pressed_keys.insert(KeyCode::KeyA);
+
+        let mut max_box_err = 0.0f32;
+        let mut c1_max_cam = 0.0f32;
+        let mut c2_max_cam = 0.0f32;
+
+        for step in 0..120u32 {
+            let now_ms = start.elapsed().as_millis() as u64;
+            if step == 30 {
+                inp1.pressed_keys.insert(KeyCode::KeyF);
+            } else {
+                inp1.pressed_keys.remove(&KeyCode::KeyF);
+            }
+
+            rt1.tick(&mut w1, &inp1, now_ms);
+            s1.run_tick(&mut w1, false);
+            rt2.tick(&mut w2, &inp2, now_ms);
+            s2.run_tick(&mut w2, false);
+
+            let find_pos = |w: &ApproxWorld, id: u32| -> Option<Vec3> {
+                w.ecs
+                    .query::<(&NetId, &Transform)>()
+                    .iter()
+                    .find(|(_, (n, _))| n.0 == id)
+                    .map(|(_, (_, t))| t.position)
+            };
+
+            for (_, (nid1, meta1, tf1)) in
+                w1.ecs.query::<(&NetId, &ReplicatedMeta, &Transform)>().iter()
+            {
+                if meta1.is_dynamic && meta1.archetype != ARCH_PLAYER {
+                    if let Some(tf2) = find_pos(&w2, nid1.0) {
+                        max_box_err = max_box_err.max(tf1.position.distance(tf2));
+                    }
+                }
+            }
+
+            for (w, pid, max_lag) in [(&w1, 1u32, &mut c1_max_cam), (&w2, 2u32, &mut c2_max_cam)] {
+                if let (Some(p), Some(c)) = (
+                    find_pos(w, pid),
+                    w.ecs
+                        .query::<(&Camera, &Transform)>()
+                        .iter()
+                        .find(|(_, (ca, _))| ca.active)
+                        .map(|(_, (_, t))| t.position),
+                ) {
+                    let err_off = w
+                        .resources
+                        .get::<ErrorSmoother>()
+                        .map(|sm| sm.offset_for(NetId(pid)))
+                        .unwrap_or(Vec3::ZERO);
+                    let orbit =
+                        Quat::from_euler(approximate::glam::EulerRot::YXZ, 0.0, -0.32, 0.0)
+                            * Vec3::new(0.0, 0.0, 10.5);
+                    let ideal = p + err_off + Vec3::Y * 1.8 + orbit;
+                    let xz = ((c.x - ideal.x).powi(2) + (c.z - ideal.z).powi(2)).sqrt();
+                    *max_lag = (*max_lag).max(xz);
+                }
+            }
+
+            std::thread::sleep(Duration::from_millis(16));
+        }
+
+        let s1_end = h1.snapshot_status();
+        let s2_end = h2.snapshot_status();
+        rt2.stop_current(&mut w2);
+        rt1.stop_current(&mut w1);
+
+        assert_eq!(s1_end.entity_count, 25);
+        assert_eq!(s2_end.entity_count, 25);
+        assert!(
+            max_box_err < 1.0,
+            "Dynamic boxes diverged too far between 2 real UDP clients: max_box_err={max_box_err:.3}m"
+        );
+        assert!(
+            c1_max_cam < 0.30 && c2_max_cam < 0.30,
+            "Camera lag too large: c1={c1_max_cam:.3}m c2={c2_max_cam:.3}m"
+        );
     }
 }

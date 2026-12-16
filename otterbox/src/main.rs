@@ -10,7 +10,10 @@ use approx_console::{
 use approximate::prelude::*;
 use arena::{register_arena_systems, upload_arena_assets};
 use maps::{normalize_map_name, ALL_MAPS};
-use session::{CameraMode, SessionCommand, SessionHandle, SessionRuntime, SpawnKind};
+use session::{
+    register_session_post_physics, CameraMode, SessionCommand, SessionHandle, SessionRuntime,
+    SpawnKind,
+};
 use std::net::SocketAddr;
 
 const OTTERBOX_BANNER: &str = r#"
@@ -389,13 +392,80 @@ fn build_console(session: SessionHandle) -> Console {
 fn main() {
     approximate::env_logger::init();
 
+    let args: Vec<String> = std::env::args().collect();
+    let mut title = "otterbox".to_string();
+    let mut win_w = 1280u32;
+    let mut win_h = 720u32;
+    let mut auto_start_sky = false;
+
     let (session_handle, mut session_runtime) = SessionRuntime::create();
+
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--title" => {
+                if let Some(t) = args.get(i + 1) {
+                    title = t.clone();
+                    i += 1;
+                }
+            }
+            "--size" => {
+                if let Some(sz) = args.get(i + 1) {
+                    if let Some((w, h)) = sz.split_once('x') {
+                        if let (Ok(pw), Ok(ph)) = (w.parse::<u32>(), h.parse::<u32>()) {
+                            win_w = pw.max(320);
+                            win_h = ph.max(240);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            "--host" => {
+                let port = args
+                    .get(i + 1)
+                    .filter(|s| !s.starts_with("--"))
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(7777);
+                let map = args
+                    .get(i + 2)
+                    .filter(|s| !s.starts_with("--"))
+                    .and_then(|s| normalize_map_name(s))
+                    .unwrap_or("arena")
+                    .to_string();
+                session_handle.send(SessionCommand::Host { port, map });
+                auto_start_sky = true;
+                if title == "otterbox" {
+                    title = format!("otterbox :: HOST :{port}");
+                }
+            }
+            "--connect" => {
+                if let Some(raw) = args.get(i + 1) {
+                    let addr_str = if raw.contains(':') {
+                        raw.clone()
+                    } else {
+                        format!("{raw}:7777")
+                    };
+                    if let Ok(addr) = addr_str.parse::<SocketAddr>() {
+                        session_handle.send(SessionCommand::Connect { addr });
+                        auto_start_sky = true;
+                        if title == "otterbox" {
+                            title = format!("otterbox :: CLIENT -> {addr}");
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
     let mut console = build_console(session_handle.clone());
 
     let app = App::new(AppConfig {
-        title: "otterbox".to_string(),
-        width: 1280,
-        height: 720,
+        title,
+        width: win_w,
+        height: win_h,
         fixed_hz: 60.0,
         threaded_simulation: true,
         show_debug_ui: false,
@@ -414,11 +484,11 @@ fn main() {
         dithering_strength: 0.0,
         shadows_enabled: true,
         sky: SkyConfig {
-            enabled: false, // Empty dark screen until `test` / `host` / `connect`
+            enabled: auto_start_sky,
             ..SkyConfig::preset(SkyPreset::Day)
         },
         outline_enabled: true,
-        show_grid: false,
+        show_grid: auto_start_sky,
         show_debug_lines: false,
         clear_color: [0.025, 0.020, 0.014],
         ..Default::default()
@@ -426,6 +496,7 @@ fn main() {
     .on_setup(|ctx| {
         upload_arena_assets(ctx.device, ctx.renderer);
         register_arena_systems(ctx.world, ctx.schedule, false);
+        register_session_post_physics(ctx.world, ctx.schedule);
     })
     .on_tick(move |world, live_input, now_ms| {
         session_runtime.tick(world, live_input, now_ms);

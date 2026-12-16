@@ -339,10 +339,11 @@ pub fn next_free_net_id(world: &ApproxWorld) -> u32 {
 /// Spawns any replicated entity from a `NetSpawnDesc`.
 ///
 /// - On Server / Solo (`local_client_peer == None`): dynamic objects are full `RigidBody::dynamic()`.
-/// - On Network Client (`local_client_peer == Some(my_pid)`): ONLY the local player (`net_id == my_pid`)
-///   is `RigidBody::dynamic()` for 0ms prediction; all other dynamic entities are
-///   `RigidBody::kinematic_position_based()` driven smoothly by `SnapshotInterpolator` so
-///   they collide with the local player and glide at silky 144 FPS with ZERO physics fighting!
+/// - On Network Client (`local_client_peer == Some(my_pid)`):
+///   - Remote players (`ARCH_PLAYER`, `net_id != my_pid`) are `RigidBody::kinematic_position_based()`
+///     driven smoothly by `SnapshotInterpolator`.
+///   - The local player AND dynamic physics props (`ARCH_BOX`, `ARCH_BALL`) are `RigidBody::dynamic()`
+///     so pushing boxes feels instant (0 ms) and is gently reconciled via `PropPredictor` + `ErrorSmoother`.
 pub fn spawn_from_desc(
     world: &mut ApproxWorld,
     desc: &NetSpawnDesc,
@@ -384,8 +385,12 @@ pub fn spawn_from_desc(
         is_dynamic: desc.is_dynamic,
     };
 
-    let is_remote_dynamic = match local_client_peer {
-        Some(my_peer) => desc.is_dynamic && desc.net_id != NetId(my_peer.0),
+    let is_remote_player = match local_client_peer {
+        Some(my_peer) => {
+            desc.is_dynamic
+                && desc.archetype == ARCH_PLAYER
+                && desc.net_id != NetId(my_peer.0)
+        }
         None => false,
     };
 
@@ -408,7 +413,7 @@ pub fn spawn_from_desc(
             MaterialHandle(desc.material),
         )),
         ARCH_PLAYER => {
-            let rb = if is_remote_dynamic {
+            let rb = if is_remote_player {
                 RigidBody::kinematic_position_based()
             } else {
                 RigidBody::dynamic().with_locked_rotations()
@@ -426,16 +431,11 @@ pub fn spawn_from_desc(
             ))
         }
         ARCH_BALL => {
-            let rb = if is_remote_dynamic {
-                RigidBody::kinematic_position_based()
-            } else {
-                RigidBody::dynamic()
-            };
             world.ecs.spawn((
                 desc.net_id,
                 meta,
                 tf,
-                rb,
+                RigidBody::dynamic(),
                 Collider::ball(he.x).with_restitution(0.5),
                 Velocity::linear(vel),
                 MeshHandle(desc.mesh),
@@ -444,16 +444,11 @@ pub fn spawn_from_desc(
         }
         _ => {
             // ARCH_BOX (crates, bowling pins, dominoes)
-            let rb = if is_remote_dynamic {
-                RigidBody::kinematic_position_based()
-            } else {
-                RigidBody::dynamic()
-            };
             world.ecs.spawn((
                 desc.net_id,
                 meta,
                 tf,
-                rb,
+                RigidBody::dynamic(),
                 Collider::cuboid(he.x, he.y, he.z),
                 Velocity::linear(vel),
                 MeshHandle(desc.mesh),

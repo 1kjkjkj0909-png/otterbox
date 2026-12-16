@@ -33,8 +33,9 @@ pub mod prelude {
     pub use approx_net::{
         Channel, ClientNetStats, ErrorSmoother, InMemoryNetwork, IncomingMapReset,
         LinkConditioner, LocalPredictor, NetClient, NetClock, NetEntityState, NetId, NetPlugin,
-        NetServer, NetSpawnDesc, NetTransport, PeerId, QuantizedQuat, ReconcileResult,
-        SampledEntityState, ServerConfig, SnapshotInterpolator, UdpTransport,
+        NetServer, NetSpawnDesc, NetTransport, PeerId, PropCorrection, PropPredictor,
+        QuantizedQuat, ReconcileResult, SampledEntityState, ServerConfig, SnapshotInterpolator,
+        UdpTransport,
     };
     pub use approx_physics::{
         Collider, ColliderShape, CollisionEvent, ExternalForce, PhysicsPlugin, PhysicsWorld,

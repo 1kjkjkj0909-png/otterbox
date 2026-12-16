@@ -333,4 +333,26 @@ mod tests {
         assert!(desc.contains("Input:"));
         assert!(desc.contains("Transform:"));
     }
+
+    #[test]
+    fn input_log_ignores_stale_tick_for_latest_per_player() {
+        let mut log = InputLog::new(32);
+        let newer = PlayerInput {
+            move_axis: [1.0, 0.0],
+            buttons: BTN_SPRINT,
+            ..Default::default()
+        };
+        let older = PlayerInput {
+            move_axis: [-1.0, 0.0],
+            buttons: 0,
+            ..Default::default()
+        };
+        log.record(TickId(10), PlayerId(1), newer);
+        // Out-of-order older packet arrives later
+        log.record(TickId(8), PlayerId(1), older);
+
+        let fallback = log.get_or_latest(TickId(11), PlayerId(1));
+        assert_eq!(fallback.move_axis, [1.0, 0.0]);
+        assert_eq!(fallback.buttons, BTN_SPRINT);
+    }
 }

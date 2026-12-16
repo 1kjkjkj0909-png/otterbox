@@ -154,6 +154,7 @@ pub struct NetSpawnDesc {
 pub enum NetMessage {
     Hello {
         client_name: String,
+        session_nonce: u64,
     },
     Welcome {
         peer_id: PeerId,
