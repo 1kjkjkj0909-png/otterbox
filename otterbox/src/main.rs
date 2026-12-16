@@ -654,7 +654,7 @@ fn main() {
     })
     .with_render_config(RenderConfig {
         mode: RenderMode::TexelSplatting,
-        cubemap_resolution: 256,
+        cubemap_resolution: 512,
         grid_snap_size: 0.0,
         splat_scale: 1.06,
         surface_align_splats: false,
