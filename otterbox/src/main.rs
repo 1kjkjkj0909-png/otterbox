@@ -476,10 +476,13 @@ fn draw_map_picker(
             ui.separator();
 
             let body_height = (screen_height - 150.0).max(220.0);
+            let body_shift = 32.0_f32.min((ui.available_width() * 0.05).max(0.0));
+            let body_width = (ui.available_width() - body_shift).max(120.0);
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), body_height),
+                egui::vec2(body_width, body_height),
                 Layout::left_to_right(Align::Center),
                 |ui| {
+                    ui.add_space(body_shift);
                     let side_width = (ui.available_width() * 0.30).clamp(185.0, 300.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(side_width, body_height),
@@ -550,8 +553,8 @@ fn draw_map_picker(
 
                         let gap = 10.0;
                         let rail_width = ui.available_width();
-                        let card_width = ((rail_width - gap * 2.0) / 3.0).clamp(115.0, 210.0);
-                        let card_height = (card_width * 1.55).clamp(190.0, 330.0);
+                        let card_width = ((rail_width - gap * 2.0) / 3.0).clamp(95.0, 175.0);
+                        let card_height = (card_width * 1.8).clamp(180.0, 315.0);
                         let carousel_content_height = card_height + 43.0;
                         ui.add_space(((body_height - carousel_content_height) * 0.5).max(0.0));
                         ui.allocate_ui_with_layout(
