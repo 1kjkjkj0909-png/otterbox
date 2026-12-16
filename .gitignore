@@ -1,0 +1,10 @@
+# Артефакты сборки Rust (engine/target, otterbox/target и т.д.)
+target/
+
+# Тестовая игра внутри папки движка — в репозиторий не выкладываем
+engine/games/
+engine/game/
+
+# ОС / редакторы
+.DS_Store
+Thumbs.db

@@ -1,0 +1,41 @@
+[package]
+name = "approximate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["debug-ui", "hot-reload"]
+dynamic_linking = ["dep:approx_dylib"]
+debug-ui = ["approx_app/debug-ui"]
+hot-reload = ["approx_render/hot-reload"]
+physics-parallel = ["approx_physics/physics-parallel"]
+
+[dependencies]
+approx_core.workspace = true
+approx_physics.workspace = true
+approx_net.workspace = true
+approx_render.workspace = true
+approx_app.workspace = true
+approx_dylib = { workspace = true, optional = true }
+glam.workspace = true
+hecs.workspace = true
+serde.workspace = true
+log.workspace = true
+env_logger.workspace = true
+
+[[example]]
+name = "01_headless_determinism"
+path = "../../examples/01_headless_determinism.rs"
+
+[[example]]
+name = "02_multiplayer_headless"
+path = "../../examples/02_multiplayer_headless.rs"
+
+[[example]]
+name = "03_texel_splatting"
+path = "../../examples/03_texel_splatting.rs"
+
+[[example]]
+name = "04_multiplayer_demo"
+path = "../../examples/04_multiplayer_demo.rs"

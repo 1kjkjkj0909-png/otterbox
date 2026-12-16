@@ -1,0 +1,20 @@
+[package]
+name = "approx_render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["hot-reload"]
+hot-reload = ["dep:notify"]
+
+[dependencies]
+approx_core.workspace = true
+glam.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+gltf.workspace = true
+image.workspace = true
+log.workspace = true
+notify = { workspace = true, optional = true }
+pollster.workspace = true

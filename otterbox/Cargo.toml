@@ -1,0 +1,23 @@
+[package]
+name = "otterbox"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+approximate = { path = "../engine/crates/approximate" }
+approx_console = { path = "../engine/crates/approx_console" }
+serde = { version = "1.0", features = ["derive"] }
+
+# Те же профили, что и в workspace движка, чтобы игра работала на полной скорости.
+[profile.dev]
+opt-level = 1
+debug = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

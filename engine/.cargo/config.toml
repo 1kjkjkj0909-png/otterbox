@@ -1,0 +1,16 @@
+# Fast linking configuration for approximate
+# 1) Uses LLVM's LLD (rust-lld) instead of MSVC link.exe for ultra-fast linking.
+# 2) Use `cargo dev-run <example>` to also enable dynamic linking (approx_dylib.dll).
+
+[target.x86_64-pc-windows-msvc]
+linker = "C:/Users/muha17/.rustup/toolchains/stable-x86_64-pc-windows-msvc/lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe"
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+[alias]
+# Ultra-fast dev runs using dynamic linking (approx_dylib.dll) + rust-lld
+dev-run = "run --features approximate/dynamic_linking --example"
+dev-build = "build --features approximate/dynamic_linking"
+dev-check = "check --workspace --all-targets"
+otterbox = "run --manifest-path ../otterbox/Cargo.toml --features approximate/dynamic_linking"

@@ -1,0 +1,13 @@
+[package]
+name = "approx_net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+approx_core.workspace = true
+hecs.workspace = true
+glam.workspace = true
+serde.workspace = true
+postcard.workspace = true
+log.workspace = true

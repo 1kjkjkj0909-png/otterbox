@@ -1,0 +1,15 @@
+[package]
+name = "approx_dylib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+approx_core.workspace = true
+approx_physics.workspace = true
+approx_net.workspace = true
+approx_render.workspace = true
+approx_app.workspace = true

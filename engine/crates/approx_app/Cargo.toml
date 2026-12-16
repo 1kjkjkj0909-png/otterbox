@@ -1,0 +1,23 @@
+[package]
+name = "approx_app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["debug-ui"]
+debug-ui = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit"]
+
+[dependencies]
+approx_core.workspace = true
+approx_physics.workspace = true
+approx_net.workspace = true
+approx_render.workspace = true
+glam.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true
+log.workspace = true
+egui = { workspace = true, optional = true }
+egui-wgpu = { workspace = true, optional = true }
+egui-winit = { workspace = true, optional = true }

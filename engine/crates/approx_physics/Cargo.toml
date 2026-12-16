@@ -1,0 +1,19 @@
+[package]
+name = "approx_physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["determinism"]
+determinism = ["rapier3d/enhanced-determinism"]
+physics-parallel = ["rapier3d/parallel", "rapier3d/simd-stable"]
+
+[dependencies]
+approx_core.workspace = true
+hecs.workspace = true
+glam.workspace = true
+serde.workspace = true
+postcard.workspace = true
+rapier3d = { version = "0.22", default-features = false, features = ["dim3", "f32", "serde-serialize"] }
+log.workspace = true

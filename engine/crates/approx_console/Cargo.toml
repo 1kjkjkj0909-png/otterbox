@@ -1,0 +1,13 @@
+[package]
+name = "approx_console"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["render-commands"]
+render-commands = ["dep:approx_render"]
+
+[dependencies]
+egui.workspace = true
+approx_render = { workspace = true, optional = true }
