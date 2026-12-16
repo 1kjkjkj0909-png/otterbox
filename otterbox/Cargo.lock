@@ -2286,6 +2286,7 @@ version = "0.1.0"
 dependencies = [
  "approx_console",
  "approximate",
+ "egui",
  "serde",
 ]
 

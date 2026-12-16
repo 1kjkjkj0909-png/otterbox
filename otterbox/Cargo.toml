@@ -7,6 +7,7 @@ license = "MIT"
 [dependencies]
 approximate = { path = "../engine/crates/approximate" }
 approx_console = { path = "../engine/crates/approx_console" }
+egui = "0.31.1"
 serde = { version = "1.0", features = ["derive"] }
 
 # Те же профили, что и в workspace движка, чтобы игра работала на полной скорости.
