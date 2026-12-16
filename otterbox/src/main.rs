@@ -430,13 +430,13 @@ fn draw_map_picker(
         .frame(
             egui::Frame::NONE
                 .fill(BG)
-                .inner_margin(egui::Margin::same(28)),
+                .inner_margin(egui::Margin::same(48)),
         )
         .show(ctx, |ui| {
             let screen = ui.max_rect();
             let painter = ui.painter();
             painter.rect_stroke(
-                screen.shrink(14.0),
+                screen.expand(14.0),
                 egui::CornerRadius::ZERO,
                 Stroke::new(1.0_f32, Color32::from_rgb(81, 69, 47)),
                 egui::StrokeKind::Inside,
@@ -549,34 +549,40 @@ fn draw_map_picker(
                         ui.add_space(8.0);
 
                         let gap = 10.0;
-                        let card_width =
-                            ((ui.available_width() - gap * 2.0) / 3.0).clamp(115.0, 230.0);
-                        let card_height = (card_width * 1.55).clamp(190.0, 350.0);
+                        let rail_width = ui.available_width();
+                        let card_width = ((rail_width - gap * 2.0) / 3.0).clamp(115.0, 210.0);
+                        let card_height = (card_width * 1.55).clamp(190.0, 330.0);
                         let carousel_content_height = card_height + 43.0;
                         ui.add_space(((body_height - carousel_content_height) * 0.5).max(0.0));
-                        ui.horizontal_centered(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for offset in [-1isize, 0, 1] {
-                                let map_index = (*selected_map as isize + offset)
-                                    .rem_euclid(ALL_MAPS.len() as isize)
-                                    as usize;
-                                let is_selected = offset == 0;
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(card_width, card_height),
-                                    Sense::click(),
-                                );
-                                paint_map_card(
-                                    ui.painter(),
-                                    rect,
-                                    ALL_MAPS[map_index].0,
-                                    map_index,
-                                    is_selected,
-                                );
-                                if response.clicked() && !is_selected {
-                                    *selected_map = map_index;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(rail_width, card_height),
+                            Layout::left_to_right(Align::Center),
+                            |row| {
+                                let row_width = card_width * 3.0 + gap * 2.0;
+                                row.add_space(((rail_width - row_width) * 0.5).max(0.0));
+                                row.spacing_mut().item_spacing.x = gap;
+                                for offset in [-1isize, 0, 1] {
+                                    let map_index = (*selected_map as isize + offset)
+                                        .rem_euclid(ALL_MAPS.len() as isize)
+                                        as usize;
+                                    let is_selected = offset == 0;
+                                    let (rect, response) = row.allocate_exact_size(
+                                        egui::vec2(card_width, card_height),
+                                        Sense::click(),
+                                    );
+                                    paint_map_card(
+                                        row.painter(),
+                                        rect,
+                                        ALL_MAPS[map_index].0,
+                                        map_index,
+                                        is_selected,
+                                    );
+                                    if response.clicked() && !is_selected {
+                                        *selected_map = map_index;
+                                    }
                                 }
-                            }
-                        });
+                            },
+                        );
                         ui.add_space(5.0);
                         ui.with_layout(Layout::top_down(Align::Center), |ui| {
                             ui.label(
@@ -612,120 +618,312 @@ fn paint_map_card(
 
     let palettes = [
         (
-            Color32::from_rgb(92, 111, 99),
-            Color32::from_rgb(55, 73, 61),
+            Color32::from_rgb(71, 104, 94),
+            Color32::from_rgb(35, 57, 49),
+            Color32::from_rgb(28, 40, 31),
+            Color32::from_rgb(187, 137, 69),
         ),
         (
-            Color32::from_rgb(83, 100, 94),
-            Color32::from_rgb(57, 68, 59),
+            Color32::from_rgb(80, 110, 106),
+            Color32::from_rgb(45, 70, 66),
+            Color32::from_rgb(35, 49, 41),
+            Color32::from_rgb(189, 144, 78),
         ),
         (
-            Color32::from_rgb(88, 107, 97),
-            Color32::from_rgb(52, 72, 59),
+            Color32::from_rgb(74, 103, 96),
+            Color32::from_rgb(38, 64, 57),
+            Color32::from_rgb(30, 43, 34),
+            Color32::from_rgb(195, 147, 76),
         ),
         (
-            Color32::from_rgb(106, 104, 88),
-            Color32::from_rgb(65, 72, 58),
+            Color32::from_rgb(114, 105, 79),
+            Color32::from_rgb(70, 71, 52),
+            Color32::from_rgb(48, 48, 35),
+            Color32::from_rgb(219, 164, 77),
         ),
         (
-            Color32::from_rgb(83, 101, 104),
-            Color32::from_rgb(55, 70, 65),
-        ),
-        (Color32::from_rgb(89, 97, 87), Color32::from_rgb(60, 68, 55)),
-        (
-            Color32::from_rgb(92, 108, 97),
-            Color32::from_rgb(58, 74, 61),
+            Color32::from_rgb(69, 105, 116),
+            Color32::from_rgb(40, 72, 79),
+            Color32::from_rgb(31, 47, 48),
+            Color32::from_rgb(210, 169, 97),
         ),
         (
-            Color32::from_rgb(103, 92, 78),
-            Color32::from_rgb(70, 61, 50),
+            Color32::from_rgb(82, 105, 92),
+            Color32::from_rgb(47, 67, 54),
+            Color32::from_rgb(34, 47, 36),
+            Color32::from_rgb(193, 153, 89),
+        ),
+        (
+            Color32::from_rgb(77, 112, 107),
+            Color32::from_rgb(42, 77, 67),
+            Color32::from_rgb(30, 48, 37),
+            Color32::from_rgb(210, 169, 90),
+        ),
+        (
+            Color32::from_rgb(104, 83, 67),
+            Color32::from_rgb(69, 55, 43),
+            Color32::from_rgb(46, 38, 30),
+            Color32::from_rgb(211, 138, 63),
         ),
     ];
-    let (sky, hills) = palettes[index % palettes.len()];
+    let (sky, hills, ground, accent) = palettes[index % palettes.len()];
     let border = if selected {
         Color32::from_rgb(226, 163, 74)
     } else {
         Color32::from_rgb(83, 78, 62)
     };
-    painter.rect_filled(
-        rect,
-        egui::CornerRadius::ZERO,
-        Color32::from_rgb(13, 18, 14),
+    let label_height = 34.0;
+    let scene =
+        egui::Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - label_height));
+    let art = painter.with_clip_rect(scene);
+    let point = |x: f32, y: f32| {
+        Pos2::new(
+            scene.left() + scene.width() * x,
+            scene.top() + scene.height() * y,
+        )
+    };
+
+    art.rect_filled(scene, egui::CornerRadius::ZERO, sky);
+    let sun = point(0.78, 0.19);
+    art.circle_filled(
+        sun,
+        scene.width() * 0.12,
+        Color32::from_rgba_unmultiplied(240, 193, 112, 20),
     );
-    painter.rect_filled(
-        egui::Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - 34.0)),
-        egui::CornerRadius::ZERO,
-        sky,
+    art.circle_filled(
+        sun,
+        scene.width() * 0.075,
+        Color32::from_rgba_unmultiplied(240, 193, 112, 35),
     );
-    let scene = egui::Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - 34.0));
-    painter.circle_filled(
-        Pos2::new(
-            scene.right() - scene.width() * 0.18,
-            scene.top() + scene.height() * 0.18,
-        ),
-        5.0,
-        Color32::from_rgb(226, 163, 74),
+    art.circle_filled(sun, scene.width() * 0.025, Color32::from_rgb(241, 181, 84));
+
+    let cloud = Color32::from_rgba_unmultiplied(205, 203, 173, 42);
+    art.rect_filled(
+        egui::Rect::from_min_size(point(0.12, 0.23), Vec2::new(scene.width() * 0.18, 3.0)),
+        egui::CornerRadius::same(2),
+        cloud,
     );
-    let points = [
-        Pos2::new(scene.left(), scene.top() + scene.height() * 0.66),
-        Pos2::new(
-            scene.left() + scene.width() * 0.18,
-            scene.top() + scene.height() * 0.42,
-        ),
-        Pos2::new(
-            scene.left() + scene.width() * 0.31,
-            scene.top() + scene.height() * 0.68,
-        ),
-        Pos2::new(
-            scene.left() + scene.width() * 0.52,
-            scene.top() + scene.height() * 0.28,
-        ),
-        Pos2::new(
-            scene.left() + scene.width() * 0.70,
-            scene.top() + scene.height() * 0.64,
-        ),
-        Pos2::new(scene.right(), scene.top() + scene.height() * 0.39),
-        Pos2::new(scene.right(), scene.bottom()),
-        Pos2::new(scene.left(), scene.bottom()),
+    art.rect_filled(
+        egui::Rect::from_min_size(point(0.18, 0.20), Vec2::new(scene.width() * 0.11, 3.0)),
+        egui::CornerRadius::same(2),
+        cloud,
+    );
+
+    let far_ridge = [
+        point(0.0, 0.68),
+        point(0.15, 0.48),
+        point(0.26, 0.61),
+        point(0.45, 0.34),
+        point(0.61, 0.63),
+        point(0.79, 0.44),
+        point(1.0, 0.57),
+        point(1.0, 0.88),
+        point(0.0, 0.88),
     ];
-    painter.add(egui::Shape::convex_polygon(
-        points.to_vec(),
+    art.add(egui::Shape::convex_polygon(
+        far_ridge.to_vec(),
         hills,
         Stroke::NONE,
     ));
+    let near_ridge = [
+        point(0.0, 0.78),
+        point(0.17, 0.62),
+        point(0.32, 0.76),
+        point(0.52, 0.50),
+        point(0.70, 0.74),
+        point(0.88, 0.57),
+        point(1.0, 0.67),
+        point(1.0, 0.91),
+        point(0.0, 0.91),
+    ];
+    art.add(egui::Shape::convex_polygon(
+        near_ridge.to_vec(),
+        Color32::from_rgb(35, 51, 43),
+        Stroke::NONE,
+    ));
+    art.rect_filled(
+        egui::Rect::from_min_max(point(0.0, 0.78), scene.right_bottom()),
+        egui::CornerRadius::ZERO,
+        ground,
+    );
+    art.line_segment(
+        [point(0.0, 0.78), point(1.0, 0.78)],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(220, 184, 111, 95)),
+    );
+
+    let cube = |x: f32, y: f32, width: f32, height: f32| {
+        let r = egui::Rect::from_min_max(point(x, y - height), point(x + width, y));
+        art.rect_filled(r, egui::CornerRadius::ZERO, accent);
+        art.rect_filled(
+            egui::Rect::from_min_max(point(x + width * 0.58, y - height), r.right_bottom()),
+            egui::CornerRadius::ZERO,
+            Color32::from_rgb(93, 73, 48),
+        );
+        let top = [
+            point(x, y - height),
+            point(x + width * 0.25, y - height - height * 0.12),
+            point(x + width, y - height - height * 0.12),
+            point(x + width * 0.78, y - height),
+        ];
+        art.add(egui::Shape::convex_polygon(
+            top.to_vec(),
+            Color32::from_rgb(227, 186, 117),
+            Stroke::NONE,
+        ));
+        art.line_segment(
+            [
+                point(x + width * 0.58, y - height),
+                point(x + width * 0.58, y),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(35, 28, 20, 110)),
+        );
+    };
+    let platform = |x: f32, y: f32, width: f32| {
+        let top = [
+            point(x, y),
+            point(x + width * 0.12, y - 0.035),
+            point(x + width, y - 0.035),
+            point(x + width * 0.88, y),
+        ];
+        art.add(egui::Shape::convex_polygon(
+            top.to_vec(),
+            Color32::from_rgb(192, 155, 99),
+            Stroke::NONE,
+        ));
+        art.rect_filled(
+            egui::Rect::from_min_max(point(x + width * 0.12, y), point(x + width, y + 0.045)),
+            egui::CornerRadius::ZERO,
+            Color32::from_rgb(91, 72, 49),
+        );
+    };
+
+    match index {
+        0 => {
+            cube(0.14, 0.79, 0.20, 0.14);
+            cube(0.36, 0.78, 0.22, 0.22);
+            cube(0.43, 0.54, 0.19, 0.22);
+            cube(0.66, 0.79, 0.19, 0.17);
+        }
+        1 => {
+            for row in 0..4 {
+                let offset = if row % 2 == 0 { 0.02 } else { 0.09 };
+                for col in 0..4 {
+                    cube(
+                        offset + col as f32 * 0.22,
+                        0.78 - row as f32 * 0.12,
+                        0.19,
+                        0.105,
+                    );
+                }
+            }
+        }
+        2 => {
+            for row in 0..6 {
+                let y = 0.79 - row as f32 * 0.10;
+                cube(0.37 + if row % 2 == 0 { 0.0 } else { 0.03 }, y, 0.25, 0.09);
+            }
+            for row in 0..4 {
+                art.rect_filled(
+                    egui::Rect::from_min_max(
+                        point(0.44, 0.73 - row as f32 * 0.10),
+                        point(0.48, 0.77 - row as f32 * 0.10),
+                    ),
+                    egui::CornerRadius::ZERO,
+                    Color32::from_rgb(62, 91, 77),
+                );
+                art.rect_filled(
+                    egui::Rect::from_min_max(
+                        point(0.55, 0.73 - row as f32 * 0.10),
+                        point(0.59, 0.77 - row as f32 * 0.10),
+                    ),
+                    egui::CornerRadius::ZERO,
+                    Color32::from_rgb(62, 91, 77),
+                );
+            }
+        }
+        3 => {
+            platform(0.12, 0.72, 0.25);
+            platform(0.40, 0.62, 0.24);
+            platform(0.68, 0.74, 0.22);
+            cube(0.45, 0.61, 0.13, 0.15);
+            cube(0.77, 0.73, 0.10, 0.13);
+        }
+        4 => {
+            let lane = [
+                point(0.34, 0.79),
+                point(0.66, 0.79),
+                point(0.56, 0.48),
+                point(0.44, 0.48),
+            ];
+            art.add(egui::Shape::convex_polygon(
+                lane.to_vec(),
+                Color32::from_rgb(181, 145, 93),
+                Stroke::NONE,
+            ));
+            for (x, y) in [
+                (0.46, 0.56),
+                (0.50, 0.55),
+                (0.54, 0.56),
+                (0.48, 0.62),
+                (0.52, 0.62),
+            ] {
+                art.circle_filled(
+                    point(x, y),
+                    scene.width() * 0.018,
+                    Color32::from_rgb(224, 216, 184),
+                );
+                art.circle_filled(
+                    point(x, y + 0.022),
+                    scene.width() * 0.014,
+                    Color32::from_rgb(171, 71, 55),
+                );
+            }
+            art.circle_filled(
+                point(0.62, 0.73),
+                scene.width() * 0.055,
+                Color32::from_rgb(205, 153, 80),
+            );
+        }
+        5 => {
+            for i in 0..7 {
+                let x = 0.12 + i as f32 * 0.115;
+                let y = 0.76 - (i % 3) as f32 * 0.075;
+                let top = [point(x, y), point(x + 0.045, y - 0.12), point(x + 0.085, y)];
+                art.add(egui::Shape::convex_polygon(
+                    top.to_vec(),
+                    Color32::from_rgb(193, 183, 148),
+                    Stroke::new(2.0_f32, Color32::from_rgb(130, 54, 44)),
+                ));
+            }
+        }
+        6 => {
+            platform(0.10, 0.75, 0.22);
+            platform(0.39, 0.61, 0.22);
+            platform(0.68, 0.47, 0.22);
+            cube(0.17, 0.72, 0.12, 0.12);
+            cube(0.47, 0.58, 0.12, 0.12);
+            cube(0.76, 0.44, 0.12, 0.12);
+        }
+        _ => {
+            cube(0.15, 0.79, 0.22, 0.13);
+            cube(0.40, 0.79, 0.22, 0.13);
+            cube(0.65, 0.79, 0.22, 0.13);
+            cube(0.27, 0.64, 0.22, 0.13);
+            cube(0.52, 0.64, 0.22, 0.13);
+            cube(0.40, 0.49, 0.22, 0.13);
+        }
+    }
+
     painter.rect_filled(
         egui::Rect::from_min_max(
-            Pos2::new(scene.left(), scene.bottom() - scene.height() * 0.27),
-            scene.right_bottom(),
+            Pos2::new(rect.left(), rect.bottom() - label_height),
+            rect.max,
         ),
-        egui::CornerRadius::ZERO,
-        Color32::from_rgb(57, 49, 34),
-    );
-    for (x, scale) in [(0.22, 0.72), (0.48, 1.0), (0.74, 0.82)] {
-        let width = scene.width() * 0.17 * scale;
-        let height = scene.height() * 0.20 * scale;
-        let bottom = scene.bottom() - scene.height() * 0.22;
-        let left = scene.left() + scene.width() * x;
-        let block =
-            egui::Rect::from_min_size(Pos2::new(left, bottom - height), Vec2::new(width, height));
-        painter.rect_filled(
-            block,
-            egui::CornerRadius::ZERO,
-            Color32::from_rgb(132, 100, 57),
-        );
-        painter.rect_filled(
-            egui::Rect::from_min_size(block.min, Vec2::new(width, 4.0)),
-            egui::CornerRadius::ZERO,
-            Color32::from_rgb(178, 139, 77),
-        );
-    }
-    painter.rect_filled(
-        egui::Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 34.0), rect.max),
         egui::CornerRadius::ZERO,
         Color32::from_rgb(10, 13, 11),
     );
     painter.text(
-        Pos2::new(rect.left() + 9.0, rect.bottom() - 17.0),
+        Pos2::new(rect.left() + 9.0, rect.bottom() - label_height * 0.5),
         Align2::LEFT_CENTER,
         map.to_ascii_uppercase(),
         FontId::monospace(11.0),
