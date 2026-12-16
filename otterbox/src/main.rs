@@ -400,238 +400,347 @@ enum MenuPage {
 
 #[derive(Debug, PartialEq, Eq)]
 enum MenuAction {
-    Home,
-    Maps,
     Start(String),
     Exit,
 }
 
 fn draw_game_menu(
     ctx: &egui::Context,
-    page: MenuPage,
+    _page: MenuPage,
     selected_map: &mut usize,
     screen_height: f32,
 ) -> Option<MenuAction> {
-    use egui::{Align, Color32, FontId, Frame, Layout, Margin, RichText, ScrollArea, Stroke};
+    draw_map_picker(ctx, selected_map, screen_height)
+}
 
-    const AMBER: Color32 = Color32::from_rgb(244, 177, 78);
-    const BRIGHT: Color32 = Color32::from_rgb(255, 218, 151);
-    const MUTED: Color32 = Color32::from_rgb(142, 103, 55);
-    const PANEL: Color32 = Color32::from_rgb(18, 13, 8);
-    const BACKGROUND: Color32 = Color32::from_rgb(7, 6, 4);
+fn draw_map_picker(
+    ctx: &egui::Context,
+    selected_map: &mut usize,
+    screen_height: f32,
+) -> Option<MenuAction> {
+    use egui::{Align, Color32, FontId, Layout, RichText, Sense, Stroke};
 
+    const AMBER: Color32 = Color32::from_rgb(226, 163, 74);
+    const MUTED: Color32 = Color32::from_rgb(130, 128, 111);
+    const BRIGHT: Color32 = Color32::from_rgb(237, 219, 184);
+    const BG: Color32 = Color32::from_rgb(9, 12, 10);
     let mut action = None;
+
     egui::CentralPanel::default()
-        .frame(Frame::NONE.fill(BACKGROUND))
+        .frame(
+            egui::Frame::NONE
+                .fill(BG)
+                .inner_margin(egui::Margin::same(28)),
+        )
         .show(ctx, |ui| {
             let screen = ui.max_rect();
             let painter = ui.painter();
+            painter.rect_stroke(
+                screen.shrink(14.0),
+                egui::CornerRadius::ZERO,
+                Stroke::new(1.0_f32, Color32::from_rgb(81, 69, 47)),
+                egui::StrokeKind::Inside,
+            );
             for row in 0..(screen.height() / 4.0) as usize {
                 let y = screen.top() + row as f32 * 4.0;
                 painter.hline(
                     screen.x_range(),
                     y,
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(244, 177, 78, 7)),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(226, 163, 74, 5)),
                 );
             }
-            painter.rect_stroke(
-                screen.shrink(14.0),
-                egui::CornerRadius::ZERO,
-                Stroke::new(1.0_f32, MUTED),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                screen.left_top() + egui::vec2(30.0, 24.0),
-                egui::Align2::LEFT_TOP,
-                "OTTERBOX // TERMINAL 01",
-                FontId::monospace(13.0),
-                AMBER,
-            );
-            if screen.width() > 650.0 {
-                painter.text(
-                    screen.right_top() + egui::vec2(-30.0, 24.0),
-                    egui::Align2::RIGHT_TOP,
-                    "LOCAL BUILD  |  1987",
-                    FontId::monospace(13.0),
-                    MUTED,
-                );
-            }
-            painter.text(
-                screen.left_bottom() + egui::vec2(30.0, -24.0),
-                egui::Align2::LEFT_BOTTOM,
-                "APPROX SYSTEMS  /  READY",
-                FontId::monospace(12.0),
-                MUTED,
-            );
 
-            ui.vertical_centered(|ui| {
-                ui.add_space((screen.height() * 0.09).clamp(44.0, 72.0));
-                Frame::new()
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.5_f32, AMBER))
-                    .inner_margin(Margin::same(24))
-                    .show(ui, |ui| {
-                        ui.set_width((screen.width() - 100.0).clamp(180.0, 600.0));
-                        let button_width = ui.available_width();
-                        let visuals = ui.visuals_mut();
-                        visuals.override_text_color = Some(AMBER);
-                        visuals.widgets.inactive.bg_fill = PANEL;
-                        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, AMBER);
-                        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, BRIGHT);
-                        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BRIGHT);
-                        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, BRIGHT);
-                        for widget in [
-                            &mut visuals.widgets.inactive,
-                            &mut visuals.widgets.hovered,
-                            &mut visuals.widgets.active,
-                            &mut visuals.widgets.noninteractive,
-                        ] {
-                            widget.corner_radius = egui::CornerRadius::ZERO;
-                        }
-                        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, MUTED);
+            let scroll_y = ui.input(|input| input.raw_scroll_delta.y);
+            if scroll_y.abs() > 0.0 {
+                let direction = if scroll_y < 0.0 { 1 } else { -1 };
+                *selected_map = (*selected_map as isize + direction)
+                    .rem_euclid(ALL_MAPS.len() as isize) as usize;
+            }
+
+            let header_height = 38.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("OTTERBOX")
+                        .color(AMBER)
+                        .font(FontId::monospace(14.0)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("MAP SELECT")
+                            .color(MUTED)
+                            .font(FontId::monospace(11.0)),
+                    );
+                });
+            });
+            ui.add_space(header_height - 18.0);
+            ui.separator();
+
+            let body_height = (screen_height - 150.0).max(220.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), body_height),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let side_width = (ui.available_width() * 0.30).clamp(185.0, 300.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(side_width, body_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.add_space(((body_height - 180.0) * 0.5).max(0.0));
+                            ui.label(
+                                RichText::new("ПЕСОЧНИЦА")
+                                    .color(AMBER)
+                                    .font(FontId::monospace(10.0)),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("OTTERBOX")
+                                    .color(BRIGHT)
+                                    .font(FontId::monospace(28.0))
+                                    .strong(),
+                            );
+                            ui.add_space(20.0);
+                            let play = egui::Button::new(
+                                RichText::new("ИГРАТЬ")
+                                    .color(Color32::from_rgb(20, 16, 10))
+                                    .font(FontId::monospace(14.0))
+                                    .strong(),
+                            )
+                            .fill(AMBER)
+                            .stroke(Stroke::new(1.0_f32, AMBER));
+                            if ui.add_sized([side_width - 12.0, 40.0], play).clicked() {
+                                action =
+                                    Some(MenuAction::Start(ALL_MAPS[*selected_map].0.to_string()));
+                            }
+                            ui.add_space(9.0);
+                            let exit = egui::Button::new(
+                                RichText::new("ВЫЙТИ")
+                                    .color(BRIGHT)
+                                    .font(FontId::monospace(13.0)),
+                            )
+                            .fill(Color32::from_rgb(15, 19, 16))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(75, 78, 67)));
+                            if ui.add_sized([side_width - 12.0, 38.0], exit).clicked() {
+                                action = Some(MenuAction::Exit);
+                            }
+                        },
+                    );
+
+                    ui.add_space(14.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("●")
-                                    .color(AMBER)
-                                    .font(FontId::monospace(14.0)),
-                            );
-                            ui.label(
-                                RichText::new("SYSTEM ONLINE")
-                                    .color(AMBER)
-                                    .font(FontId::monospace(13.0)),
+                                RichText::new("КАРТЫ")
+                                    .color(MUTED)
+                                    .font(FontId::monospace(11.0)),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new("BUILD 0.1")
-                                        .color(MUTED)
-                                        .font(FontId::monospace(12.0)),
+                                    RichText::new(format!(
+                                        "{:02} / {:02}",
+                                        *selected_map + 1,
+                                        ALL_MAPS.len()
+                                    ))
+                                    .color(AMBER)
+                                    .font(FontId::monospace(11.0)),
                                 );
                             });
                         });
-                        ui.add_space(14.0);
-                        ui.label(
-                            RichText::new("OTTERBOX")
-                                .color(BRIGHT)
-                                .font(FontId::monospace(42.0))
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new("PHYSICS SANDBOX  /  TEST ENVIRONMENT")
-                                .color(MUTED)
-                                .font(FontId::monospace(12.0)),
-                        );
-                        ui.add_space(14.0);
-                        ui.separator();
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
 
-                        match page {
-                            MenuPage::Home => {
-                                ui.label(
-                                    RichText::new("// ГЛАВНОЕ МЕНЮ")
-                                        .color(AMBER)
-                                        .font(FontId::monospace(14.0)),
+                        let gap = 10.0;
+                        let card_width =
+                            ((ui.available_width() - gap * 2.0) / 3.0).clamp(115.0, 230.0);
+                        let card_height = (card_width * 1.55).clamp(190.0, 350.0);
+                        let carousel_content_height = card_height + 43.0;
+                        ui.add_space(((body_height - carousel_content_height) * 0.5).max(0.0));
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for offset in [-1isize, 0, 1] {
+                                let map_index = (*selected_map as isize + offset)
+                                    .rem_euclid(ALL_MAPS.len() as isize)
+                                    as usize;
+                                let is_selected = offset == 0;
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(card_width, card_height),
+                                    Sense::click(),
                                 );
-                                ui.add_space(16.0);
-                                let play = egui::Button::new(
-                                    RichText::new("▶   ИГРАТЬ")
-                                        .color(BRIGHT)
-                                        .font(FontId::monospace(20.0)),
-                                )
-                                .fill(Color32::from_rgb(73, 47, 17))
-                                .stroke(Stroke::new(1.0_f32, AMBER));
-                                if ui.add_sized([button_width, 52.0], play).clicked() {
-                                    action = Some(MenuAction::Maps);
-                                }
-                                ui.add_space(10.0);
-                                let exit = egui::Button::new(
-                                    RichText::new("ВЫЙТИ")
-                                        .color(AMBER)
-                                        .font(FontId::monospace(16.0)),
-                                )
-                                .fill(Color32::from_rgb(28, 20, 12))
-                                .stroke(Stroke::new(1.0_f32, MUTED));
-                                if ui.add_sized([button_width, 44.0], exit).clicked() {
-                                    action = Some(MenuAction::Exit);
-                                }
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new("ВЫБЕРИ РЕЖИМ И ЗАПУСТИ СИМУЛЯЦИЮ")
-                                        .color(MUTED)
-                                        .font(FontId::monospace(11.0)),
+                                paint_map_card(
+                                    ui.painter(),
+                                    rect,
+                                    ALL_MAPS[map_index].0,
+                                    map_index,
+                                    is_selected,
                                 );
-                            }
-                            MenuPage::Maps => {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("// ВЫБОР КАРТЫ")
-                                            .color(AMBER)
-                                            .font(FontId::monospace(14.0)),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{} MAPS", ALL_MAPS.len()))
-                                                .color(MUTED)
-                                                .font(FontId::monospace(12.0)),
-                                        );
-                                    });
-                                });
-                                ui.add_space(10.0);
-                                ScrollArea::vertical()
-                                    .max_height((screen_height - 380.0).max(80.0))
-                                    .show(ui, |ui| {
-                                        for (index, &(map, description)) in
-                                            ALL_MAPS.iter().enumerate()
-                                        {
-                                            let active = *selected_map == index;
-                                            let fill = if active {
-                                                Color32::from_rgb(73, 47, 17)
-                                            } else {
-                                                Color32::from_rgb(24, 18, 11)
-                                            };
-                                            let stroke = if active { AMBER } else { MUTED };
-                                            let text_color = if active { BRIGHT } else { AMBER };
-                                            let label = format!(
-                                                "{}  {:<10}\n{}",
-                                                if active { ">" } else { " " },
-                                                map.to_ascii_uppercase(),
-                                                description
-                                            );
-                                            let response = ui.add_sized(
-                                                [ui.available_width(), 48.0],
-                                                egui::Button::new(
-                                                    RichText::new(label)
-                                                        .color(text_color)
-                                                        .font(FontId::monospace(12.0)),
-                                                )
-                                                .wrap()
-                                                .fill(fill)
-                                                .stroke(Stroke::new(1.0_f32, stroke)),
-                                            );
-                                            if response.hovered() {
-                                                *selected_map = index;
-                                            }
-                                            if response.clicked() {
-                                                action = Some(MenuAction::Start(map.to_string()));
-                                            }
-                                        }
-                                    });
-                                ui.add_space(8.0);
-                                if ui
-                                    .button(
-                                        RichText::new("←  НАЗАД")
-                                            .color(AMBER)
-                                            .font(FontId::monospace(14.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(MenuAction::Home);
+                                if response.clicked() && !is_selected {
+                                    *selected_map = map_index;
                                 }
                             }
-                        }
+                        });
+                        ui.add_space(5.0);
+                        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("↑  КРУТИ КОЛЕСО  ↓")
+                                    .color(MUTED)
+                                    .font(FontId::monospace(10.0)),
+                            );
+                        });
                     });
+                },
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("ESC  НАЗАД")
+                        .color(MUTED)
+                        .font(FontId::monospace(10.0)),
+                );
             });
         });
+
     action
+}
+
+fn paint_map_card(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    map: &str,
+    index: usize,
+    selected: bool,
+) {
+    use egui::{Align2, Color32, FontId, Pos2, Stroke, Vec2};
+
+    let palettes = [
+        (
+            Color32::from_rgb(92, 111, 99),
+            Color32::from_rgb(55, 73, 61),
+        ),
+        (
+            Color32::from_rgb(83, 100, 94),
+            Color32::from_rgb(57, 68, 59),
+        ),
+        (
+            Color32::from_rgb(88, 107, 97),
+            Color32::from_rgb(52, 72, 59),
+        ),
+        (
+            Color32::from_rgb(106, 104, 88),
+            Color32::from_rgb(65, 72, 58),
+        ),
+        (
+            Color32::from_rgb(83, 101, 104),
+            Color32::from_rgb(55, 70, 65),
+        ),
+        (Color32::from_rgb(89, 97, 87), Color32::from_rgb(60, 68, 55)),
+        (
+            Color32::from_rgb(92, 108, 97),
+            Color32::from_rgb(58, 74, 61),
+        ),
+        (
+            Color32::from_rgb(103, 92, 78),
+            Color32::from_rgb(70, 61, 50),
+        ),
+    ];
+    let (sky, hills) = palettes[index % palettes.len()];
+    let border = if selected {
+        Color32::from_rgb(226, 163, 74)
+    } else {
+        Color32::from_rgb(83, 78, 62)
+    };
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::ZERO,
+        Color32::from_rgb(13, 18, 14),
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - 34.0)),
+        egui::CornerRadius::ZERO,
+        sky,
+    );
+    let scene = egui::Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - 34.0));
+    painter.circle_filled(
+        Pos2::new(
+            scene.right() - scene.width() * 0.18,
+            scene.top() + scene.height() * 0.18,
+        ),
+        5.0,
+        Color32::from_rgb(226, 163, 74),
+    );
+    let points = [
+        Pos2::new(scene.left(), scene.top() + scene.height() * 0.66),
+        Pos2::new(
+            scene.left() + scene.width() * 0.18,
+            scene.top() + scene.height() * 0.42,
+        ),
+        Pos2::new(
+            scene.left() + scene.width() * 0.31,
+            scene.top() + scene.height() * 0.68,
+        ),
+        Pos2::new(
+            scene.left() + scene.width() * 0.52,
+            scene.top() + scene.height() * 0.28,
+        ),
+        Pos2::new(
+            scene.left() + scene.width() * 0.70,
+            scene.top() + scene.height() * 0.64,
+        ),
+        Pos2::new(scene.right(), scene.top() + scene.height() * 0.39),
+        Pos2::new(scene.right(), scene.bottom()),
+        Pos2::new(scene.left(), scene.bottom()),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        points.to_vec(),
+        hills,
+        Stroke::NONE,
+    ));
+    painter.rect_filled(
+        egui::Rect::from_min_max(
+            Pos2::new(scene.left(), scene.bottom() - scene.height() * 0.27),
+            scene.right_bottom(),
+        ),
+        egui::CornerRadius::ZERO,
+        Color32::from_rgb(57, 49, 34),
+    );
+    for (x, scale) in [(0.22, 0.72), (0.48, 1.0), (0.74, 0.82)] {
+        let width = scene.width() * 0.17 * scale;
+        let height = scene.height() * 0.20 * scale;
+        let bottom = scene.bottom() - scene.height() * 0.22;
+        let left = scene.left() + scene.width() * x;
+        let block =
+            egui::Rect::from_min_size(Pos2::new(left, bottom - height), Vec2::new(width, height));
+        painter.rect_filled(
+            block,
+            egui::CornerRadius::ZERO,
+            Color32::from_rgb(132, 100, 57),
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_size(block.min, Vec2::new(width, 4.0)),
+            egui::CornerRadius::ZERO,
+            Color32::from_rgb(178, 139, 77),
+        );
+    }
+    painter.rect_filled(
+        egui::Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 34.0), rect.max),
+        egui::CornerRadius::ZERO,
+        Color32::from_rgb(10, 13, 11),
+    );
+    painter.text(
+        Pos2::new(rect.left() + 9.0, rect.bottom() - 17.0),
+        Align2::LEFT_CENTER,
+        map.to_ascii_uppercase(),
+        FontId::monospace(11.0),
+        if selected {
+            Color32::from_rgb(226, 163, 74)
+        } else {
+            Color32::from_rgb(204, 199, 181)
+        },
+    );
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::ZERO,
+        Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, border),
+        egui::StrokeKind::Inside,
+    );
 }
 
 fn main() {
@@ -709,13 +818,10 @@ fn main() {
     let mut menu_page = if auto_start_sky {
         None
     } else {
-        Some(MenuPage::Home)
+        Some(MenuPage::Maps)
     };
     let mut was_idle = true;
-    let mut selected_map = ALL_MAPS
-        .iter()
-        .position(|&(map, _)| map == "arena")
-        .unwrap_or(0);
+    let mut selected_map = 0;
 
     let app = App::new(AppConfig {
         title,
@@ -772,7 +878,7 @@ fn main() {
                 .any(|key| matches!(key, KeyCode::Escape))
         {
             if menu_page == Some(MenuPage::Maps) {
-                menu_page = Some(MenuPage::Home);
+                menu_page = Some(MenuPage::Maps);
             } else if menu_page.is_none() {
                 session_handle.send(SessionCommand::Disconnect);
                 octx.render_config.show_grid = false;
@@ -853,8 +959,6 @@ fn main() {
                 egui_ctx.screen_rect().height(),
             ) {
                 match action {
-                    MenuAction::Home => menu_page = Some(MenuPage::Home),
-                    MenuAction::Maps => menu_page = Some(MenuPage::Maps),
                     MenuAction::Start(map) => {
                         octx.render_config.show_grid = true;
                         octx.render_config.sky.enabled = true;
@@ -963,10 +1067,31 @@ mod menu_tests {
             .unwrap_or_else(|| panic!("Menu button did not respond: {label}"))
     }
 
+    fn draw_picker_frame(
+        ctx: &egui::Context,
+        size: Vec2,
+        selected: &mut usize,
+        events: Vec<Event>,
+    ) {
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                draw_game_menu(ctx, MenuPage::Maps, selected, size.y);
+            },
+        );
+    }
+
     #[test]
-    fn home_buttons_open_map_picker_and_exit() {
+    fn menu_starts_default_map_and_exits() {
         for size in [egui::vec2(1280.0, 720.0), egui::vec2(640.0, 480.0)] {
-            assert_eq!(click(MenuPage::Home, size, "▶   ИГРАТЬ"), MenuAction::Maps);
+            assert_eq!(
+                click(MenuPage::Home, size, "ИГРАТЬ"),
+                MenuAction::Start(ALL_MAPS[0].0.to_string())
+            );
             assert_eq!(click(MenuPage::Home, size, "ВЫЙТИ"), MenuAction::Exit);
         }
     }
@@ -974,13 +1099,57 @@ mod menu_tests {
     #[test]
     fn map_picker_starts_map_and_can_go_back_on_small_windows() {
         for size in [egui::vec2(1280.0, 720.0), egui::vec2(640.0, 480.0)] {
-            assert_eq!(click(MenuPage::Maps, size, "←  НАЗАД"), MenuAction::Home);
-            let (map, description) = ALL_MAPS[0];
-            let label = format!(">  {:<10}\n{description}", map.to_ascii_uppercase());
+            let map = ALL_MAPS[0].0;
             assert_eq!(
-                click(MenuPage::Maps, size, &label),
+                click(MenuPage::Maps, size, "ИГРАТЬ"),
                 MenuAction::Start(map.to_string())
             );
         }
+    }
+
+    #[test]
+    fn map_picker_wheel_moves_forward_and_backward_through_all_maps() {
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1280.0, 720.0);
+        let mut selected = 0;
+        draw_picker_frame(&ctx, size, &mut selected, vec![]);
+        assert_eq!(selected, 0);
+        draw_picker_frame(
+            &ctx,
+            size,
+            &mut selected,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -1.0),
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(selected, 1);
+
+        for _ in 1..ALL_MAPS.len() {
+            draw_picker_frame(
+                &ctx,
+                size,
+                &mut selected,
+                vec![Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, -1.0),
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        assert_eq!(selected, 0);
+
+        draw_picker_frame(
+            &ctx,
+            size,
+            &mut selected,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(selected, ALL_MAPS.len() - 1);
     }
 }
