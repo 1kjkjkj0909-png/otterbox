@@ -594,6 +594,34 @@ fn draw_map_picker(
                                     .font(FontId::monospace(10.0)),
                             );
                         });
+                        ui.add_space(9.0);
+                        let selected_name = ALL_MAPS[*selected_map].0.to_ascii_uppercase();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("SELECTED")
+                                    .color(MUTED)
+                                    .font(FontId::monospace(9.0)),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new("READY // PHYSICS SCENE")
+                                        .color(AMBER)
+                                        .font(FontId::monospace(9.0)),
+                                );
+                            });
+                        });
+                        ui.add_sized(
+                            [rail_width, 30.0],
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "// {}  —  {}",
+                                    selected_name, ALL_MAPS[*selected_map].1
+                                ))
+                                .color(BRIGHT)
+                                .font(FontId::monospace(10.0)),
+                            )
+                            .wrap(),
+                        );
                     });
                 },
             );
